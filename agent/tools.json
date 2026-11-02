@@ -1,0 +1,94 @@
+[
+  {
+    "type": "webhook",
+    "name": "check_availability",
+    "description": "List real open appointment slots. Call this before offering any time to the caller. Never invent a slot.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/check_availability",
+      "method": "POST",
+      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "integer",
+            "description": "How many days ahead to search. Use 7 unless the caller asks for something further out."
+          }
+        },
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "confirm_appointment",
+    "description": "Record that the caller confirmed the existing time. Call this only after they clearly say the time works.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/confirm_appointment",
+      "method": "POST",
+      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "appointment_id": { "type": "integer", "description": "The appointment_id for this call." }
+        },
+        "required": ["appointment_id"]
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "reschedule_appointment",
+    "description": "Move the appointment to a slot the caller picked from check_availability.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/reschedule_appointment",
+      "method": "POST",
+      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "appointment_id": { "type": "integer", "description": "The appointment_id for this call." },
+          "new_start": {
+            "type": "string",
+            "description": "The chosen slot, copied exactly from check_availability (ISO 8601)."
+          }
+        },
+        "required": ["appointment_id", "new_start"]
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "cancel_appointment",
+    "description": "Cancel the appointment. Call this only when the caller explicitly asks to cancel.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/cancel_appointment",
+      "method": "POST",
+      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "appointment_id": { "type": "integer", "description": "The appointment_id for this call." }
+        },
+        "required": ["appointment_id"]
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "lookup_appointment",
+    "description": "Find an inbound caller's next appointment by phone number in E.164 form.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/lookup_appointment",
+      "method": "POST",
+      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "phone": { "type": "string", "description": "Caller phone number in E.164 form, e.g. +14155551234." }
+        },
+        "required": ["phone"]
+      }
+    }
+  }
+]
