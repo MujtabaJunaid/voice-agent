@@ -52,15 +52,75 @@ python -m venv .venv && .venv/Scripts/python -m pip install -r requirements.txt
 
 Postgres applies `sql/` on first boot. Temporal's UI is at http://localhost:8233.
 
-### 2. Expose this API
+### 2. Expose this API over HTTPS
 
-ElevenLabs and Twilio both need to reach you over HTTPS:
+Twilio and ElevenLabs both call *into* this service — tool calls, the post-call webhook, and in
+proxy mode the audio socket itself. None of that works against `localhost`, so it needs a public
+HTTPS hostname. ngrok is the quickest; any stable tunnel or a real deployment works the same way.
+
+#### 2a. Install and authenticate
+
+```bash
+winget install ngrok -s msstore     # or: choco install ngrok / scoop install ngrok
+```
+
+ngrok requires a free account. Sign up, copy the authtoken from the dashboard, and store it
+once:
+
+```bash
+ngrok config add-authtoken <YOUR_AUTHTOKEN>
+```
+
+#### 2b. Start the tunnel
 
 ```bash
 ngrok http 8000
 ```
 
-Put the hostname (no scheme) in `PUBLIC_HOST`.
+Copy the `https://` forwarding hostname **without the scheme** into `PUBLIC_HOST`:
+
+```
+PUBLIC_HOST=your-assigned-name.ngrok-free.dev
+```
+
+Every ngrok account, free included, gets one auto-assigned **dev domain** that is static — it
+does not change when you restart the agent, and `ngrok http 8000` lands on it automatically with
+no flag. You only need `--url` to pin a reserved subdomain or your own domain on a paid plan.
+(`--domain` is the old name for that flag.) So `PUBLIC_HOST` is normally set once and left alone.
+
+Websockets ride the same endpoint: `ngrok http` carries the `wss://` upgrade that proxy mode's
+`/media` socket needs, without any extra configuration.
+
+#### 2c. The request inspector
+
+`http://127.0.0.1:4040` shows every request that came through the tunnel, with full headers and
+bodies, and lets you replay them. This is the single most useful debugging tool in this setup —
+when a tool call or the post-call webhook misbehaves, look here first to see what was actually
+sent and what status went back.
+
+#### 2d. Free-plan limits that actually bite
+
+The browser interstitial does **not** apply to webhooks. It only fronts HTML browser traffic;
+programmatic POSTs from Twilio and ElevenLabs pass straight through. (If you ever need to bypass
+it by hand, send an `ngrok-skip-browser-warning` header or a non-browser `User-Agent`.)
+
+The data cap is the one to watch, and only in proxy mode:
+
+| Free plan | Limit |
+|---|---|
+| Data transfer | 1 GB / month |
+| HTTP requests | 20,000 / month |
+| Rate | 4,000 requests / minute |
+| Concurrent agents | 3 |
+
+In **`MODE=direct`** the audio never touches your tunnel — only tool calls and one post-call
+webhook per conversation cross it, which is a few KB. The caps are irrelevant.
+
+In **`MODE=proxy`** every audio frame in both directions goes through ngrok. 8 kHz µ-law is
+8 KB/s per direction, and it is base64 inside JSON frames, so reckon roughly **1.3 MB per
+call-minute** both ways combined. That puts 1 GB at somewhere around **800 minutes of calls a
+month**. Fine for development, not a production transport — deploy the service properly before
+running proxy mode at volume.
 
 ### 3. The ElevenLabs agent
 
@@ -247,22 +307,111 @@ upcoming appointment it also carries `appointment_id` and `customer_name` parame
 how the agent greets a known caller by name. A 500 means the API cannot reach Postgres; a
 connection error means `PUBLIC_HOST` or the tunnel is wrong.
 
-On ngrok's free tier the hostname changes on every restart, so after each `ngrok http 8000` you
-must update `PUBLIC_HOST`, re-run `scripts/setup_agent.py` (tool URLs are baked into the agent),
-and repoint the Twilio webhook. A reserved domain or any stable host avoids all three.
+Whenever `PUBLIC_HOST` *does* change — moving off ngrok, switching machines, a different tunnel
+— three things need updating together: `.env`, the Twilio webhook above, and the agent itself via
+`scripts/setup_agent.py` (tool URLs are baked into the agent at creation). ngrok's static dev
+domain means this is normally a one-time step rather than something you redo each restart.
 
-### 5. Run
+### 5. Run it
+
+Three long-running processes, each in its own terminal. All three stay in the foreground.
 
 ```bash
+# 1. tunnel
+ngrok http 8000
+
+# 2. API — serves the tools, the post-call webhook, and in proxy mode the media socket
 .venv/Scripts/python -m uvicorn app.main:app --port 8000
+
+# 3. Temporal worker — runs the reminder workflow and its activities
 .venv/Scripts/python -m app.worker
 ```
 
-Then book something and watch it fire:
+Order does not matter, but the worker needs Temporal up (`docker compose ps`) and the API needs
+Postgres. Confirm the API is live and reading the mode you expect:
+
+```bash
+curl -s http://127.0.0.1:8000/health
+# {"status":"ok","mode":"direct"}
+```
+
+Add `--reload` to uvicorn while editing. Do not use it in proxy mode with a call in progress — a
+reload drops the media socket mid-conversation.
+
+#### 5a. Book a test appointment
 
 ```bash
 .venv/Scripts/python scripts/book.py "Ada Lovelace" "+14155551234" "2026-11-05 14:00"
 ```
+
+It inserts the appointment and starts the reminder workflow, printing both ids.
+
+**Times are UTC.** `book.py` attaches UTC to whatever you type, so `"2026-11-05 14:00"` means
+14:00 UTC, not 14:00 where you are. Convert before typing, or edit `scripts/book.py` if you would
+rather it assume a local zone.
+
+**To make a call happen right now**, book inside the reminder window. The workflow sleeps until
+`starts_at - REMINDER_LEAD_MINUTES`; if that moment has already passed it calls immediately. With
+the default 60-minute lead, an appointment 10 minutes out dials straight away — which is how to
+test without waiting an hour.
+
+#### 5b. Watch it happen
+
+| Where | What it shows |
+|---|---|
+| http://localhost:8233 | the workflow: which step it is on, its timers, every activity, and the retry history |
+| http://127.0.0.1:4040 | each tool call and the post-call webhook as they arrive, with bodies |
+| the worker terminal | activity errors |
+
+In proxy mode you can also follow the conversation live as it happens:
+
+```bash
+curl -N https://$PUBLIC_HOST/calls/<conversation_id>/live
+```
+
+Server-sent events, one JSON object per turn (`{"role": "user", "text": "..."}`). The
+`conversation_id` appears in the `calls` table as soon as the agent socket opens. This endpoint
+does not exist in direct mode — that is the trade-off.
+
+#### 5c. Check what was recorded
+
+```bash
+docker compose exec postgres psql -U voice -d voice -c "
+select c.conversation_id, c.direction, c.attempt, c.successful, c.summary_title,
+       a.customer_name, a.status
+from calls c left join appointments a on a.id = c.appointment_id
+order by c.started_at desc limit 5;"
+```
+
+`appointments.status` is the real outcome — `confirmed`, `rescheduled` or `cancelled` means a
+tool fired and the workflow stopped calling; `no_response` means it exhausted
+`MAX_CALL_ATTEMPTS`. For the transcript of one call:
+
+```bash
+docker compose exec postgres psql -U voice -d voice -c "
+select role, text from transcript_turns
+where conversation_id = '<conversation_id>' order by seq;"
+```
+
+#### 5d. Stopping and resetting
+
+```bash
+docker compose down      # stop Postgres and Temporal, keep the data
+docker compose down -v   # also delete the volume: appointments, calls, transcripts, all of it
+```
+
+Ctrl-C the three foreground processes. In-flight workflows survive a worker restart — that is the
+point of Temporal — so a reminder scheduled for tomorrow still fires after you stop and start the
+worker tonight.
+
+#### 5e. Switching modes later
+
+1. Change `MODE` in `.env`.
+2. Re-run `scripts/setup_agent.py` — the audio format differs (`ulaw_8000` for proxy,
+   `pcm_16000` for direct) and a mismatch is silence or noise on the call.
+3. Repoint the number per **4d**: import it into ElevenLabs for direct, or set the Twilio voice
+   webhook for proxy.
+4. Restart the API and the worker.
 
 ## Changing it for a different business
 
@@ -278,11 +427,6 @@ This is the part you are meant to edit:
   to wait for the post-call webhook), `RETRY_GAP_SECONDS`, `MAX_CALL_ATTEMPTS`.
 
 Nothing else should need touching to change industry.
-
-## Switching modes
-
-Set `MODE`, re-run `scripts/setup_agent.py` (the audio format differs: `ulaw_8000` for proxy,
-`pcm_16000` for direct), repoint the Twilio webhook per step 4, restart both processes.
 
 ## Tests
 
