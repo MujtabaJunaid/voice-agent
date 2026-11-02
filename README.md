@@ -42,6 +42,53 @@ Restart the worker mid-wait and the timer survives — that is the whole reason 
 
 ## Setup
 
+### Checklist
+
+Everything the code cannot do for itself. Six of these produce a value for `.env`; four are
+dashboard configuration that produces nothing to copy, which is why they are the easiest to skip
+and the most confusing to debug. The numbered sections below carry the detail — the reference in
+brackets points at the one you want.
+
+**ElevenLabs dashboard**
+
+- [ ] Paid plan active — phone calls need one (3a)
+- [ ] Create an API key → `ELEVENLABS_API_KEY` (3a)
+- [ ] Add a post-call webhook at `https://$PUBLIC_HOST/webhooks/elevenlabs/post-call`, event
+      `post_call_transcription` → copy its signing secret to `ELEVENLABS_WEBHOOK_SECRET` (3d)
+- [ ] **`direct` only** — import the Twilio number and assign the agent to it →
+      `ELEVENLABS_PHONE_NUMBER_ID` (4d)
+
+**Twilio console**
+
+- [ ] **Trial accounts only** — add a Verified Caller ID *before* trying to buy a number (4a)
+- [ ] Buy a voice-capable number → `TWILIO_PHONE_NUMBER` (4a)
+- [ ] Copy Account SID and Auth Token → `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` (4b)
+- [ ] Create a Standard API key — this is the credential pair you hand to ElevenLabs, not the
+      account auth token (4b)
+- [ ] Enable **geo permissions** for every country you will call (4c)
+- [ ] **`proxy` only** — set the number's *A call comes in* to **Webhook**, **POST**,
+      `https://$PUBLIC_HOST/twiml/inbound` (4d)
+
+**Local**
+
+- [ ] `ngrok config add-authtoken`, then start the tunnel → `PUBLIC_HOST` (2a, 2b)
+- [ ] Generate `TOOL_API_KEY` **before** creating the agent — it gets baked into the tool
+      definitions (3b)
+- [ ] Run `scripts/setup_agent.py` → `ELEVENLABS_AGENT_ID` (3c)
+
+The four with no value to copy are the post-call webhook, geo permissions, and whichever
+number-pointing step your mode needs. Each fails quietly rather than loudly:
+
+| Skipped | What you see |
+|---|---|
+| Post-call webhook | Reminders keep calling a customer who already confirmed |
+| Geo permissions | Twilio error 21215, no call placed |
+| Number not pointed (`direct`) | Inbound rings, nothing answers |
+| Number not pointed (`proxy`) | Inbound call fails with no request reaching your API |
+
+Everything from **Changing it for a different business** onward is local code and config — no
+dashboard involved.
+
 ### 1. Infrastructure
 
 ```bash
