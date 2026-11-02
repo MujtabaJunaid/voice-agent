@@ -73,11 +73,96 @@ Put the hostname (no scheme) in `PUBLIC_HOST`.
    Copy its signing secret → `ELEVENLABS_WEBHOOK_SECRET`.
 5. Set `TOOL_API_KEY` to any long random string. It is the shared secret on every tool call.
 
-### 4. Twilio
+### 4. The Twilio number
 
-- `MODE=direct` — nothing to configure. ElevenLabs drives the number once imported.
-- `MODE=proxy` — set the number's **A call comes in** webhook to
-  `https://$PUBLIC_HOST/twiml/inbound`, **HTTP POST**, and set `TWILIO_PHONE_NUMBER`.
+#### 4a. Buy a voice-capable number
+
+**Phone Numbers → Manage → Buy a number**. Pick the country, tick **Voice** under capabilities,
+buy. Put it in `.env` as `TWILIO_PHONE_NUMBER` in E.164 form — `+14155551234`, country code
+included, no spaces or dashes.
+
+On a **trial account** you must add a Verified Caller ID before you can buy anything:
+**Phone Numbers → Manage → Verified Caller IDs → Add a new caller ID** (trial accounts verify
+by SMS only). A trial account can then place calls only *to* verified numbers, and inbound calls
+to a trial number must come *from* a verified caller ID. To test against yourself, verify your
+own mobile first. Upgrading lifts both limits.
+
+A Verified Caller ID is not a substitute for buying a number. ElevenLabs will accept one, but it
+is outbound-only — inbound calls will not work.
+
+#### 4b. Credentials
+
+`TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN` are on the Console home page. `MODE=proxy` uses
+them to place outbound calls. `MODE=direct` never reads them — ElevenLabs holds its own copy,
+which you supply in 4d.
+
+For that copy, prefer an **API key** over the account auth token so it can be revoked on its
+own: **Settings → Account settings → API keys & auth tokens → Create API key**, type
+**Standard**. Copy the SID and Secret — the secret is shown **once** and cannot be retrieved
+later.
+
+#### 4c. Geo permissions — the step that silently blocks everything
+
+Twilio blocks outbound calls to countries you have not explicitly enabled, as toll-fraud
+protection. Open **Voice → Settings → Geo permissions**, find the destination country, and
+enable it. Each country is split into low-risk and high-risk number ranges; enable the ranges
+you actually need.
+
+Skip this and calls fail with **error 21215** (`Geo Permission configuration is not permitting
+call`). When a call will not connect, search the Console **Debugger** for warnings **21215**,
+**32205**, and **13227**.
+
+Budget note: the ~1,000-calls-for-$50 figure under **Cost** is US-to-US. International
+destinations bill at much higher per-minute rates, so a Pakistan- or UK-bound reminder costs
+several times a domestic one. Check your destination at
+[twilio.com/voice/pricing](https://www.twilio.com/voice/pricing).
+
+#### 4d. Point the number at the right place
+
+The only Twilio step that differs between modes.
+
+**`MODE=direct`** — ElevenLabs owns the number. In the ElevenLabs dashboard open
+**Phone Numbers** and add one:
+
+| Field | Value |
+|---|---|
+| Label | anything, e.g. `reminders` |
+| Phone Number | the E.164 number from 4a |
+| Twilio SID | your API Key SID (or Account SID) |
+| Twilio Token | your API Key Secret (or Auth Token) |
+
+ElevenLabs asks Twilio whether the number supports inbound, outbound, or both. Assign your agent
+to it so inbound calls route there, then copy the **phone number id** into
+`ELEVENLABS_PHONE_NUMBER_ID`. Do **not** set a voice webhook in Twilio for this mode — importing
+the number hands webhook management to ElevenLabs, and your own will be overwritten or will
+fight it.
+
+**`MODE=proxy`** — you own the number. In Twilio open
+**Phone Numbers → Manage → Active numbers**, click the number, and under **Voice
+Configuration** set:
+
+| Setting | Value |
+|---|---|
+| A call comes in | **Webhook** |
+| URL | `https://$PUBLIC_HOST/twiml/inbound` |
+| HTTP method | **POST** |
+
+POST is required — `/twiml/inbound` is POST-only and a GET returns 405. Save.
+
+#### 4e. Check it before placing a real call
+
+```bash
+curl -X POST https://$PUBLIC_HOST/twiml/inbound -d "From=%2B14155551234"
+```
+
+You should get TwiML containing `<Stream url="wss://$PUBLIC_HOST/media">`. If that caller has an
+upcoming appointment it also carries `appointment_id` and `customer_name` parameters — that is
+how the agent greets a known caller by name. A 500 means the API cannot reach Postgres; a
+connection error means `PUBLIC_HOST` or the tunnel is wrong.
+
+On ngrok's free tier the hostname changes on every restart, so after each `ngrok http 8000` you
+must update `PUBLIC_HOST`, re-run `scripts/setup_agent.py` (tool URLs are baked into the agent),
+and repoint the Twilio webhook. A reserved domain or any stable host avoids all three.
 
 ### 5. Run
 
@@ -102,6 +187,8 @@ This is the part you are meant to edit:
 - `agent/tools.json` — add a tool here and an endpoint in `app/tools.py` to match.
 - `sql/001_schema.sql` — `free_slots` hardcodes Mon–Fri 09:00–17:00 UTC. Change the `where`
   clause for different hours, or a different timezone.
+- `.env` — `REMINDER_LEAD_MINUTES` (how far ahead to call), `ANSWER_WINDOW_SECONDS` (how long
+  to wait for the post-call webhook), `RETRY_GAP_SECONDS`, `MAX_CALL_ATTEMPTS`.
 
 Nothing else should need touching to change industry.
 
@@ -113,13 +200,27 @@ Set `MODE`, re-run `scripts/setup_agent.py` (the audio format differs: `ulaw_800
 ## Tests
 
 ```bash
+.venv/Scripts/python -m pip install -r requirements-dev.txt
 .venv/Scripts/python -m pytest
 ```
 
-`tests/test_db.py` needs the Postgres from compose. `tests/test_core.py` covers webhook
-signature verification, tool auth, TwiML escaping, and runs the reminder workflow against
-Temporal's time-skipping test server — the three-attempt retry is verified in about a second of
-real time rather than ninety minutes.
+17 tests, about 17 seconds. `docker compose up -d` must be running: `tests/test_db.py` uses the
+real Postgres and `tests/test_workflow.py` the real Temporal.
+
+- `tests/test_core.py` — webhook HMAC (valid, tampered, stale, missing), tool auth, TwiML
+  parameter escaping, health.
+- `tests/test_db.py` — availability only returns business hours, booking a slot removes it from
+  availability, the confirm → reschedule → cancel → lookup round trip, and inbound TwiML
+  attaching a known caller's appointment.
+- `tests/test_workflow.py` — the reminder stops calling once confirmed, gives up after the
+  configured attempts, and ends its answer-wait early when the post-call webhook signals. The
+  retry timings come from `ReminderInput`, so these run with one-second gaps instead of thirty
+  minutes.
+
+Two things worth knowing if you extend the workflow: Temporal's default converter cannot
+deserialize `SomeDataclass | None`, nor a `datetime` field inside a dataclass. Keep activity
+payloads JSON-native — `AppointmentView` carries a `found` flag and an ISO `starts_at` string
+for exactly that reason.
 
 ## Security notes
 
