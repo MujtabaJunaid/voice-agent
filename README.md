@@ -62,16 +62,103 @@ ngrok http 8000
 
 Put the hostname (no scheme) in `PUBLIC_HOST`.
 
-### 3. ElevenLabs
+### 3. The ElevenLabs agent
 
-1. Create an API key → `ELEVENLABS_API_KEY`.
-2. Push the agent: `.venv/Scripts/python scripts/setup_agent.py reminder`. It prints an agent id
-   → `ELEVENLABS_AGENT_ID`.
-3. Import your Twilio number under **Phone Numbers** (label, number, Twilio SID, Twilio token).
-   Copy the phone number id → `ELEVENLABS_PHONE_NUMBER_ID`.
-4. Add a post-call webhook pointing at `https://$PUBLIC_HOST/webhooks/elevenlabs/post-call`.
-   Copy its signing secret → `ELEVENLABS_WEBHOOK_SECRET`.
-5. Set `TOOL_API_KEY` to any long random string. It is the shared secret on every tool call.
+#### 3a. API key
+
+**Developers → API Keys → + Create Key** (or the profile menu → API Keys; direct link
+[elevenlabs.io/app/settings/api-keys](https://elevenlabs.io/app/settings/api-keys)). Name it,
+create it, and copy it immediately — it is shown **once**. Put it in `.env` as
+`ELEVENLABS_API_KEY`.
+
+You need a paid plan for phone calls. The $22/month tier is the one the **Cost** figure assumes.
+
+#### 3b. Tool secret
+
+Set `TOOL_API_KEY` to a long random string before creating the agent — it gets baked into the
+tool definitions:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Every tool call must present it as `x-api-key`. Without it, the agent's tools would be an
+unauthenticated write API on your appointment book.
+
+#### 3c. Create the agent from the prompts
+
+```bash
+.venv/Scripts/python scripts/setup_agent.py reminder
+```
+
+The script renders `prompts/reminder.md` and `agent/tools.json`, substituting `PUBLIC_HOST`,
+`TOOL_API_KEY`, and `BUSINESS_NAME`, then creates the agent and prints its id →
+`ELEVENLABS_AGENT_ID`. Put that in `.env` and **re-run the same command** to update the agent
+in place from then on.
+
+What it configures, so you do not have to click through it:
+
+| Setting | Value | Why |
+|---|---|---|
+| `prompt` | rendered `prompts/<name>.md` | your script |
+| `llm` | `claude-sonnet-5` | change in `scripts/setup_agent.py` |
+| `tools` | five webhook tools pointing at this API | with the `x-api-key` header |
+| `tts.voice_id` | `VOICE_ID` constant | swap for any voice id |
+| audio format | `ulaw_8000` proxy / `pcm_16000` direct | must match the transport |
+| `overrides.agent.first_message` | **true** | see below |
+| `dynamic_variable_placeholders` | defaults for the `{{...}}` variables | see below |
+
+Two settings there are easy to miss and both fail *silently*:
+
+- **`first_message` override must be enabled.** Per-call overrides are rejected unless the agent
+  opts in at `platform_settings.overrides.conversation_config_override.agent.first_message`.
+  Leave it off and every reminder call falls back to the generic greeting instead of
+  "Hi Ada, this is a reminder about your appointment on Thursday" — with no error anywhere.
+- **Unset dynamic variables render literally.** A prompt referencing `{{customer_name}}` shows
+  the raw `{{customer_name}}` text when nothing is supplied, which the agent can read out loud.
+  Inbound calls from unknown numbers have no appointment attached, so the script sets
+  `dynamic_variable_placeholders` defaults (`customer_name` → "there"). Add a default whenever
+  you add a `{{variable}}` to a prompt.
+
+Variables this project passes per call: `customer_name`, `appointment_time`, `appointment_id`.
+`{{business_name}}` is substituted at render time, not at call time, so it needs no default.
+
+#### 3d. Post-call webhook
+
+This is how a conversation's outcome gets back into Postgres, and how the Temporal workflow
+learns the call finished. Without it, reminders retry until they hit `MAX_CALL_ATTEMPTS` even
+when the customer confirmed.
+
+In the ElevenLabs dashboard add a **post-call webhook** (workspace webhook settings, or on the
+agent) with:
+
+| Field | Value |
+|---|---|
+| URL | `https://$PUBLIC_HOST/webhooks/elevenlabs/post-call` |
+| Event | `post_call_transcription` |
+
+Copy the **signing secret** into `ELEVENLABS_WEBHOOK_SECRET`. The endpoint verifies the HMAC and
+returns 401 on anything unsigned, stale, or tampered with, so the secret is not optional — a
+blank one rejects every delivery.
+
+#### 3e. Attach the phone number
+
+`MODE=direct` only. Import the Twilio number under **Phone Numbers** and copy the phone number
+id into `ELEVENLABS_PHONE_NUMBER_ID`. Full field list in **4d** — do that step after buying the
+number.
+
+`MODE=proxy` needs no number here; the agent is reached over a signed WebSocket instead, and
+`ELEVENLABS_PHONE_NUMBER_ID` can stay blank.
+
+#### 3f. Check the agent before calling
+
+```bash
+curl -s -X POST https://$PUBLIC_HOST/tools/check_availability   -H "x-api-key: $TOOL_API_KEY" -H "content-type: application/json"   -d '{"days": 7}'
+```
+
+A JSON list of slots means the tool the agent depends on is reachable with the same credentials
+the agent will use. `401` means `TOOL_API_KEY` does not match what was baked into the agent —
+re-run `scripts/setup_agent.py` after changing it.
 
 ### 4. The Twilio number
 

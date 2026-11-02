@@ -33,11 +33,26 @@ def conversation_config(prompt: str, tools: list[dict]) -> dict:
             "language": "en",
             "first_message": f"Hi, you've reached {BUSINESS_NAME}. How can I help?",
             "prompt": {"prompt": prompt, "llm": "claude-sonnet-5", "tools": tools},
+            "dynamic_variables": {
+                "dynamic_variable_placeholders": {
+                    "customer_name": "there",
+                    "appointment_time": "your upcoming appointment",
+                    "appointment_id": "",
+                }
+            },
         },
         "tts": {"voice_id": VOICE_ID, "agent_output_audio_format": audio_format},
         "asr": {"user_input_audio_format": audio_format},
         "turn": {"turn_timeout": 7},
         "conversation": {"max_duration_seconds": 600},
+    }
+
+
+def platform_settings() -> dict:
+    return {
+        "overrides": {
+            "conversation_config_override": {"agent": {"first_message": True}}
+        }
     }
 
 
@@ -50,11 +65,19 @@ async def main() -> None:
 
     agents = client().conversational_ai.agents
     if config.elevenlabs_agent_id:
-        await agents.update(agent_id=config.elevenlabs_agent_id, conversation_config=body)
+        await agents.update(
+            agent_id=config.elevenlabs_agent_id,
+            conversation_config=body,
+            platform_settings=platform_settings(),
+        )
         print(f"updated agent {config.elevenlabs_agent_id} from prompts/{which}.md")
         return
 
-    created = await agents.create(name=f"{BUSINESS_NAME} {which}", conversation_config=body)
+    created = await agents.create(
+        name=f"{BUSINESS_NAME} {which}",
+        conversation_config=body,
+        platform_settings=platform_settings(),
+    )
     print(f"created agent {created.agent_id} — put this in ELEVENLABS_AGENT_ID")
 
 
