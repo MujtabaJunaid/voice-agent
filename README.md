@@ -453,6 +453,67 @@ deserialize `SomeDataclass | None`, nor a `datetime` field inside a dataclass. K
 payloads JSON-native — `AppointmentView` carries a `found` flag and an ISO `starts_at` string
 for exactly that reason.
 
+## Troubleshooting
+
+Every error string below is one this project actually produces. Start at
+`http://127.0.0.1:4040` — most "the agent is broken" reports are a tool call returning 401 or
+never arriving at all, and the inspector shows both immediately.
+
+### It will not start
+
+| Symptom | Cause and fix |
+|---|---|
+| `ValidationError: 7 validation errors` — `public_host Field required` | No `.env`, or you are not in the repo root. Settings reads `.env` from the working directory. Blank values pass; **absent keys do not** — copy `.env.example` and keep every line. |
+| `ConnectionRefusedError: [WinError 1225] The remote computer refused the network connection` | Postgres is not up, or `DATABASE_URL` has the wrong port. `docker compose ps`. |
+| `failed to resolve reference "docker.io/temporalio/auto-setup:…": not found` | The pinned image tag was pulled from Docker Hub. List current tags and bump `docker-compose.yml`: `curl -s "https://hub.docker.com/v2/repositories/temporalio/auto-setup/tags?page_size=25&ordering=last_updated"` |
+| Worker cannot reach Temporal although the container is up | `auto-setup` spends ~30s building its schemas on first boot. `docker compose exec temporal tctl --address temporal:7233 cluster health` should print `SERVING`. |
+
+### The agent cannot use its tools
+
+| Symptom | Cause and fix |
+|---|---|
+| Agent cannot check availability; `401` on `/tools/…` in the inspector | `TOOL_API_KEY` in `.env` no longer matches what was baked into the agent. Re-run `scripts/setup_agent.py`. |
+| No tool calls reach the inspector at all | The agent's tool URLs still point at an older `PUBLIC_HOST`. They are baked in at creation — re-run `scripts/setup_agent.py`. |
+| `404 no such appointment` | `appointment_id` never reached the agent. Direct mode passes it in `dynamic_variables`; proxy mode in the Stream `<Parameter>`. Check the request body in the inspector. |
+| Agent offers times that are not really free | It answered from the prompt instead of calling `check_availability`. Keep the "never invent availability" instruction when you rewrite prompts. |
+
+### The call connects but behaves wrong
+
+| Symptom | Cause and fix |
+|---|---|
+| Twilio **error 21215** | Destination country not enabled in geo permissions — see **4c**. |
+| Outbound call to an unverified number fails on a trial account | Trial accounts can only call Verified Caller IDs — see **4a**. |
+| Generic "you've reached …" greeting instead of "Hi Ada, this is a reminder …" | The `first_message` override is disabled on the agent, so the per-call greeting is dropped with no error. `setup_agent.py` enables it now; re-run it on an agent created before that. |
+| Agent reads `{{customer_name}}` out loud | A prompt variable with no default. Add it to `dynamic_variable_placeholders` in `scripts/setup_agent.py`. |
+| Silence, static, or chipmunk audio | Audio format mismatch. `ulaw_8000` for proxy, `pcm_16000` for direct. Re-run `scripts/setup_agent.py` after changing `MODE`. |
+| `405` on `/twiml/inbound` | The Twilio webhook is set to GET. It must be **POST** — see **4d**. |
+| `500` on `/twiml/inbound` | The API cannot reach Postgres; the caller lookup fails. Same fix as the startup row above. |
+| Inbound rings but no agent answers, `MODE=direct` | The number has no agent assigned in ElevenLabs, or you also set a Twilio voice webhook that is competing with ElevenLabs. Direct mode wants no Twilio webhook. |
+
+### The reminder never fires
+
+| Symptom | Cause and fix |
+|---|---|
+| Scheduled time passes and nothing happens | The worker is not running. Durable timers still need a worker polling the task queue to act on them. Check http://localhost:8233 — the workflow will be sitting on a timer with no poller. |
+| `WorkflowAlreadyStartedError: Workflow execution already started` | One reminder per appointment, by design: the id is `reminder-{appointment_id}`. Terminate the existing one in the Temporal UI, or book a new appointment. |
+| Call arrives hours off | `book.py` attaches **UTC** to whatever you typed — see **5a**. |
+| Keeps calling after the customer confirmed | The post-call webhook is not arriving, so the workflow never learns the call ended. Look for a POST to `/webhooks/elevenlabs/post-call` in the inspector; a `401` there means `ELEVENLABS_WEBHOOK_SECRET` is wrong or blank. |
+| Marked `no_response` even though they answered | The outcome is read from `appointments.status`, not from the transcript — so the agent never called `confirm_appointment`. Check the transcript and tighten the prompt's instruction to call the tool. |
+
+### Extending the workflow
+
+Temporal's default payload converter is stricter than it looks, and both of these fail as an
+endless retry loop rather than a clean error — the workflow simply never progresses while the
+worker terminal repeats `Failed activation on workflow`.
+
+| Error in the worker log | Fix |
+|---|---|
+| `RuntimeError: Failed decoding arguments` caused by `Failed converting to app.workflows.X \| None` | No `Dataclass \| None` across an activity boundary. Return the dataclass with a `found: bool` flag, as `AppointmentView` does. |
+| `Failed converting field starts_at on dataclass` / `Unserializable type during conversion: <class 'datetime.datetime'>` | No `datetime` fields inside an activity payload. Pass ISO strings and parse in the workflow. |
+
+When a workflow is stuck, the first traceback in the worker terminal is the real error; every
+line after it is the same failure retrying.
+
 ## Security notes
 
 - Every tool endpoint requires `x-api-key`. Without it the agent's tools are an open write API
