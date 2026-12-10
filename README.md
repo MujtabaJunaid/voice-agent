@@ -16,10 +16,12 @@ the line.
 
 One real agent-to-agent call, recorded as it ran. Nobody spoke on either end of it.
 
-[![An agent-to-agent booking call](demo/duet-call.gif)](https://github.com/MujtabaJunaid/voice-agent/raw/main/demo/duet-call.mp4)
+[![An agent-to-agent booking call](demo/duet-call.gif)](https://github.com/MujtabaJunaid/voice-agent/blob/main/demo/duet-call.mp4)
 
-The GIF above is silent. **▶ [Play it with sound](https://github.com/MujtabaJunaid/voice-agent/raw/main/demo/duet-call.mp4)** (68 seconds)
-· [audio only](https://github.com/MujtabaJunaid/voice-agent/raw/main/demo/duet-call.mp3) · [every turn and tool call](demo/duet-transcript.md)
+The GIF above is silent, because GitHub will not embed a video player in a README.
+**▶ [Play it with sound](https://github.com/MujtabaJunaid/voice-agent/blob/main/demo/duet-call.mp4)** opens the file on GitHub, which does play it
+(68 seconds) · [audio only](https://github.com/MujtabaJunaid/voice-agent/blob/main/demo/duet-call.mp3) ·
+[every turn and tool call](demo/duet-transcript.md)
 
 The caller agent asks for a weekday morning cleaning, the receptionist agent checks real
 availability and offers real times, and the caller picks one. Watch the middle of it: the
