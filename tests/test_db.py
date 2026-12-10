@@ -3,6 +3,7 @@
 import os
 import uuid
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -31,33 +32,45 @@ def client():
         yield test_client
 
 
-def test_availability_returns_business_hours_slots(client):
-    response = client.post("/tools/check_availability", json={"days": 7}, headers=KEY)
-    assert response.status_code == 200
-    offered = response.json()["slots"]
+def test_availability_only_offers_times_the_clinic_is_open(client):
+    hours = {row["weekday"]: row for row in client.portal.call(db.opening_hours)}
+    zone = ZoneInfo(settings().clinic_timezone)
+    offered = offered_slots(client, days=7)
     assert offered, "expected at least one free slot in the next 7 days"
     for entry in offered:
         slot = datetime.fromisoformat(entry["start"])
         assert slot > datetime.now(timezone.utc)
-        assert slot.isoweekday() <= 5
-        assert 9 <= slot.hour < 17
-        assert slot.strftime("%A") in entry["spoken"]
+        local = slot.astimezone(zone)
+        day = hours.get(local.isoweekday())
+        assert day is not None, f"offered a slot on {local:%A}, which is not a working day"
+        assert day["opens"] <= local.strftime("%H:%M:%S") < day["closes"]
+        assert local.strftime("%A") in entry["spoken"]
 
 
-def test_booking_a_slot_removes_it_from_availability(client):
+def test_a_slot_only_disappears_once_every_provider_is_busy(client):
     first = offered_slots(client, days=7)[0]
     target = datetime.fromisoformat(first["start"])
-
-    async def book() -> int | None:
-        return await db.create_appointment("Slot Taker", unique_phone(), target)
-
-    appointment_id = client.portal.call(book)
-    assert appointment_id is not None
+    providers = client.portal.call(db.list_providers)
+    booked = []
     try:
+        for provider in providers:
+            booked.append(
+                client.portal.call(
+                    db.create_appointment,
+                    "Slot Taker",
+                    unique_phone(),
+                    target,
+                    None,
+                    provider["id"],
+                )
+            )
+        assert any(booked), "expected to take at least one provider out of the slot"
         after = offered_slots(client, days=7)
         assert first["start"] not in [entry["start"] for entry in after]
     finally:
-        client.portal.call(db.set_appointment_status, appointment_id, "cancelled")
+        for appointment_id in booked:
+            if appointment_id is not None:
+                client.portal.call(db.set_appointment_status, appointment_id, "cancelled")
 
 
 def test_book_confirm_reschedule_cancel_and_lookup(client):

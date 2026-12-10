@@ -2,6 +2,7 @@
 
 import json
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -16,6 +17,11 @@ from app.config import settings  # noqa: E402
 
 KEY = {"x-api-key": settings().tool_api_key}
 PHONE = "+441632960123"
+RACE_PHONE = "+441632960125"
+
+
+def unique_phone() -> str:
+    return f"+1999{uuid.uuid4().int % 10 ** 7:07d}"
 
 
 @pytest.fixture
@@ -53,29 +59,36 @@ def test_every_duet_tool_maps_to_a_real_route(client):
         assert client.post(route["path"], json={}).status_code == 401
 
 
-def test_booking_refuses_a_time_the_clinic_never_offered(client):
-    sunday = datetime.now(timezone.utc) + timedelta(days=(6 - datetime.now(timezone.utc).weekday()) % 7 + 7)
+def test_booking_refuses_a_day_the_clinic_is_shut(client):
+    now = datetime.now(timezone.utc)
+    sunday = now + timedelta(days=(6 - now.weekday()) % 7 + 7)
     for start in (
         sunday.replace(hour=9, minute=0, second=0, microsecond=0),
         sunday.replace(hour=3, minute=0, second=0, microsecond=0),
     ):
         response = client.post(
             "/tools/book_appointment",
-            json={"customer_name": "Ada", "phone": PHONE, "start": start.isoformat()},
+            json={"customer_name": "Ada", "phone": unique_phone(), "start": start.isoformat()},
             headers=KEY,
         )
         assert response.status_code == 200
-        assert response.json()["status"] == "not_bookable"
+        assert response.json()["status"] == "closed_that_day"
+        assert "closed" in response.json()["reason"]
 
 
 def test_booking_refuses_a_slot_outside_business_hours(client):
-    start = datetime.fromisoformat(first_free(client)).replace(hour=4, minute=0)
+    start = datetime.fromisoformat(first_free(client)) + timedelta(days=7)
     response = client.post(
         "/tools/book_appointment",
-        json={"customer_name": "Ada", "phone": PHONE, "start": start.isoformat()},
+        json={
+            "customer_name": "Ada",
+            "phone": unique_phone(),
+            "start": start.replace(hour=4, minute=0).isoformat(),
+        },
         headers=KEY,
-    )
-    assert response.json()["status"] == "not_bookable"
+    ).json()
+    assert response["status"] in ("outside_business_hours", "closed_that_day")
+    assert response["appointment_id"] is None
 
 
 @pytest.mark.parametrize("phone", ["phone number", "Your Name", "123", "+0123456", "n/a"])
@@ -88,26 +101,33 @@ def test_booking_refuses_a_phone_number_that_cannot_be_dialled(client, phone):
     assert response.status_code == 422
 
 
-def test_the_same_slot_cannot_be_booked_twice(client):
+def test_one_provider_cannot_be_booked_twice_over(client):
     start = first_free(client)
-    first = client.post(
-        "/tools/book_appointment",
-        json={"customer_name": "Ada Lovelace", "phone": PHONE, "start": start},
-        headers=KEY,
-    ).json()
-    assert first["status"] == "booked"
-    appointment_id = int(first["appointment_id"])
+    booked = []
     try:
-        again = client.post(
-            "/tools/book_appointment",
-            json={"customer_name": "Someone Else", "phone": "+441632960124", "start": start},
-            headers=KEY,
-        ).json()
-        assert again["status"] in ("slot_taken", "not_bookable")
-        assert again["appointment_id"] is None
+        for _ in range(len(client.portal.call(db.list_providers)) + 1):
+            attempt = client.post(
+                "/tools/book_appointment",
+                json={"customer_name": "Ada Lovelace", "phone": unique_phone(), "start": start},
+                headers=KEY,
+            ).json()
+            if attempt["status"] != "booked":
+                assert attempt["status"] in ("slot_taken", "provider_busy")
+                assert attempt["appointment_id"] is None
+                break
+            booked.append(int(attempt["appointment_id"]))
+        else:
+            raise AssertionError("the clinic kept booking past the number of providers it has")
+
+        providers = {
+            client.portal.call(db.get_appointment, appointment_id)["provider_id"]
+            for appointment_id in booked
+        }
+        assert len(providers) == len(booked), "two bookings landed on the same provider"
         assert start not in [entry["start"] for entry in offered(client)]
     finally:
-        client.portal.call(db.set_appointment_status, appointment_id, "cancelled")
+        for appointment_id in booked:
+            client.portal.call(db.set_appointment_status, appointment_id, "cancelled")
 
 
 def test_the_database_refuses_an_overlap_even_without_the_tool_check(client):
@@ -115,7 +135,7 @@ def test_the_database_refuses_an_overlap_even_without_the_tool_check(client):
 
     async def book(minutes: int) -> int | None:
         return await db.create_appointment(
-            "Race Condition", "+441632960125", start + timedelta(minutes=minutes)
+            "Race Condition", RACE_PHONE, start + timedelta(minutes=minutes)
         )
 
     appointment_id = client.portal.call(book, 0)

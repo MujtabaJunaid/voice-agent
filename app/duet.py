@@ -8,6 +8,7 @@ without a phone number, a tunnel or an ElevenLabs account. Both brains run on a 
 import json
 import logging
 import pathlib
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ import httpx
 
 from . import db
 from .config import settings
+from .tools import EMERGENCY
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +27,17 @@ CALLER = "user"
 RECEPTIONIST = "agent"
 HANG_UP = "hang_up"
 MAX_TOOL_ROUNDS = 3
+
+CLAIMS_BOOKED = re.compile(
+    r"\b(i(?:'ve| have)?\s+(?:booked|scheduled|got you (?:in|down))|"
+    r"you(?:'re| are)\s+(?:booked|all set|confirmed)|"
+    r"that(?:'s| is)\s+(?:booked|confirmed|all set)|"
+    r"your appointment (?:is|has been)\s+(?:booked|confirmed|set))\b",
+    re.I,
+)
+NOT_BOOKED_YET = (
+    "Sorry, I have not got that in the diary yet. Let me take the details and do it properly."
+)
 
 HANG_UP_TOOL = {
     "type": "function",
@@ -67,6 +80,9 @@ class DuetResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
     appointment_id: int | None = None
     outcome: str = "unfinished"
+    silences: int = 0
+    escalated: bool = False
+    false_claims: int = 0
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     ended_at: datetime | None = None
 
@@ -220,14 +236,29 @@ async def run(
         receptionist.said(opening)
         caller.hear(opening)
 
+        def say(reply: str) -> None:
+            result.turns.append(Turn(RECEPTIONIST, config.duet_business_name, reply))
+            log.info("[%s] %s", config.duet_business_name, reply)
+            receptionist.said(reply)
+            caller.hear(reply)
+
         for _ in range(max_turns or config.duet_max_turns):
             may_hang_up = result.appointment_id is not None
             text, calls = await caller.think(model, [HANG_UP_TOOL] if may_hang_up else [])
             hung_up = next((c for c in calls if c["function"]["name"] == HANG_UP), None)
+
             if not text and hung_up is None:
-                text, _ = await caller.think(model, [])
+                result.silences += 1
+                log.info("silence %s from the caller", result.silences)
+                if result.silences >= config.duet_silence_prompts:
+                    result.outcome = "caller went quiet, line closed"
+                    say("I can't hear anything there, so I'll let you go. Do call us back.")
+                    break
+                say("Are you still there?")
+                continue
 
             if text:
+                result.silences = 0
                 result.turns.append(Turn(CALLER, caller_name, text))
                 log.info("[%s] %s", caller_name, text)
                 caller.said(text)
@@ -240,14 +271,24 @@ async def run(
                 result.outcome = str(arguments.get("outcome") or "caller hung up")
                 break
 
-            if not text:
-                continue
+            if EMERGENCY.search(text):
+                payload = await _run_tool(
+                    api, routes, "escalate_emergency", {"summary": text[:200]}
+                )
+                result.tool_calls.append(
+                    ToolCall("escalate_emergency", {"summary": text[:200]}, payload)
+                )
+                result.escalated = True
+                result.outcome = "urgent symptoms, caller sent to emergency care"
+                say(payload.get("say") or "This sounds urgent, please seek care now.")
+                break
 
             reply = await _receptionist_turn(receptionist, model, api, tools, routes, result)
-            result.turns.append(Turn(RECEPTIONIST, config.duet_business_name, reply))
-            log.info("[%s] %s", config.duet_business_name, reply)
-            receptionist.said(reply)
-            caller.hear(reply)
+            if result.appointment_id is None and CLAIMS_BOOKED.search(reply):
+                log.warning("receptionist claimed a booking that does not exist: %r", reply)
+                result.false_claims += 1
+                reply = NOT_BOOKED_YET
+            say(reply)
         else:
             result.outcome = "ran out of turns"
     finally:

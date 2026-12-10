@@ -1,18 +1,101 @@
 [
   {
     "type": "webhook",
+    "name": "resolve_when",
+    "description": "Turn a day the caller said out loud into a real date. Use this for anything relative - 'tomorrow', 'next Tuesday', 'the Tuesday after next', 'a week on Thursday', 'the 15th'. Never work a date out yourself. If it comes back with confirm true, read the spoken date back to the caller and wait for a yes before booking. If it comes back unclear, ask the caller which day they mean.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/resolve_when",
+      "method": "POST",
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "phrase": {
+            "type": "string",
+            "description": "The words the caller used for the day, exactly as they said them."
+          }
+        },
+        "required": [
+          "phrase"
+        ]
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "list_services",
+    "description": "What this clinic treats, how long each treatment takes, which clinicians do it, and the opening hours. Call this when the caller asks for a treatment you are not sure about, or asks when the clinic is open.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/list_services",
+      "method": "POST",
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "find_provider",
+    "description": "Check whether someone the caller asked for by name actually works here. If found is false the reply lists who does work here, so you can offer them instead. Call this whenever the caller names a clinician.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/find_provider",
+      "method": "POST",
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The clinician's name as the caller said it."
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    }
+  },
+  {
+    "type": "webhook",
     "name": "check_availability",
-    "description": "List real open appointment slots. Call this before offering any time to the caller. Never invent a slot. Each slot has a 'spoken' label to read out loud and a 'start' value to pass to book_appointment or reschedule_appointment - read the 'spoken' label and never work out the day or date yourself.",
+    "description": "List real open slots. Call this before offering any time, and call it again after any refusal. Never invent a slot. Each slot has a 'spoken' label to read out loud and a 'start' value to pass to book_appointment - read the 'spoken' label and never work out the day or date yourself. Pass service when the caller named a treatment, because treatments differ in length and not every clinician does every one.",
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/check_availability",
       "method": "POST",
-      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
       "request_body_schema": {
         "type": "object",
         "properties": {
           "days": {
             "type": "integer",
             "description": "How many days ahead to search. Use 7 unless the caller asks for something further out."
+          },
+          "service": {
+            "type": "string",
+            "description": "The treatment the caller asked for, in their words. Leave out if they have not said."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The clinician the caller asked for by name. Leave out if they have no preference."
+          },
+          "on_date": {
+            "type": "string",
+            "description": "A specific day as YYYY-MM-DD, only ever copied from a resolve_when reply."
+          },
+          "part_of_day": {
+            "type": "string",
+            "description": "Either morning or afternoon, if the caller said which."
           }
         },
         "required": []
@@ -22,22 +105,46 @@
   {
     "type": "webhook",
     "name": "book_appointment",
-    "description": "Book a brand new appointment into a slot that check_availability returned. Requires the caller's real name and phone number, never a placeholder. Returns slot_taken if someone else took it first, or not_bookable if the time was not one check_availability offered; either way call check_availability again and offer a different time.",
+    "description": "Book a new appointment into a slot that check_availability returned. Requires the caller's real name and phone number, never a placeholder. If the reply has a status other than booked, the booking did NOT happen - read the 'reason' to the caller, call check_availability again, and offer a different time.",
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/book_appointment",
       "method": "POST",
-      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
       "request_body_schema": {
         "type": "object",
         "properties": {
-          "customer_name": { "type": "string", "description": "The caller's full name, exactly as they said it." },
-          "phone": { "type": "string", "description": "The caller's own phone number, exactly as they said it, country code included. Never invent one and never copy an example - if the caller has not given you a number, ask for it instead of calling this tool." },
+          "customer_name": {
+            "type": "string",
+            "description": "The caller's full name, exactly as they said it."
+          },
+          "phone": {
+            "type": "string",
+            "description": "The caller's own phone number, exactly as they said it, country code included. Never invent one and never copy an example - if the caller has not given you a number, ask for it instead of calling this tool."
+          },
           "start": {
             "type": "string",
-            "description": "The 'start' value of the chosen slot, copied character for character from check_availability."
+            "description": "The 'start' value of the chosen slot, copied character for character from check_availability. It looks like 2026-12-17T09:00:00+00:00. Never send the 'spoken' label here - that is only for reading out loud."
+          },
+          "service": {
+            "type": "string",
+            "description": "The treatment the caller asked for, if they named one."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The clinician, if the caller asked for one by name."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "A short unique string for this booking attempt. Send the same value if you retry, so the caller is never booked twice."
           }
         },
-        "required": ["customer_name", "phone", "start"]
+        "required": [
+          "customer_name",
+          "phone",
+          "start"
+        ]
       }
     }
   },
@@ -48,13 +155,20 @@
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/confirm_appointment",
       "method": "POST",
-      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
       "request_body_schema": {
         "type": "object",
         "properties": {
-          "appointment_id": { "type": "integer", "description": "The appointment_id for this call." }
+          "appointment_id": {
+            "type": "integer",
+            "description": "The appointment_id for this call."
+          }
         },
-        "required": ["appointment_id"]
+        "required": [
+          "appointment_id"
+        ]
       }
     }
   },
@@ -65,17 +179,25 @@
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/reschedule_appointment",
       "method": "POST",
-      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
       "request_body_schema": {
         "type": "object",
         "properties": {
-          "appointment_id": { "type": "integer", "description": "The appointment_id for this call." },
+          "appointment_id": {
+            "type": "integer",
+            "description": "The appointment_id for this call."
+          },
           "new_start": {
             "type": "string",
-            "description": "The 'start' value of the chosen slot, copied character for character from check_availability."
+            "description": "The 'start' value of the chosen slot, copied character for character from check_availability. It looks like 2026-12-17T09:00:00+00:00. Never send the 'spoken' label here - that is only for reading out loud."
           }
         },
-        "required": ["appointment_id", "new_start"]
+        "required": [
+          "appointment_id",
+          "new_start"
+        ]
       }
     }
   },
@@ -86,13 +208,20 @@
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/cancel_appointment",
       "method": "POST",
-      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
       "request_body_schema": {
         "type": "object",
         "properties": {
-          "appointment_id": { "type": "integer", "description": "The appointment_id for this call." }
+          "appointment_id": {
+            "type": "integer",
+            "description": "The appointment_id for this call."
+          }
         },
-        "required": ["appointment_id"]
+        "required": [
+          "appointment_id"
+        ]
       }
     }
   },
@@ -103,13 +232,52 @@
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/lookup_appointment",
       "method": "POST",
-      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
       "request_body_schema": {
         "type": "object",
         "properties": {
-          "phone": { "type": "string", "description": "The phone number the caller is ringing from or gives you, digit for digit, country code included." }
+          "phone": {
+            "type": "string",
+            "description": "The phone number the caller is ringing from or gives you, digit for digit, country code included."
+          }
         },
-        "required": ["phone"]
+        "required": [
+          "phone"
+        ]
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "escalate_emergency",
+    "description": "Use the moment a caller describes something medically urgent - heavy bleeding that will not stop, facial swelling, trouble breathing or swallowing, chest pain, a knocked out tooth. Stop trying to book, call this, and read the 'say' value back word for word.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/escalate_emergency",
+      "method": "POST",
+      "request_headers": {
+        "x-api-key": "{{TOOL_API_KEY}}"
+      },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "string",
+            "description": "What the caller described, in a few words."
+          },
+          "customer_name": {
+            "type": "string",
+            "description": "Their name if you have it."
+          },
+          "phone": {
+            "type": "string",
+            "description": "Their number if you have it."
+          }
+        },
+        "required": [
+          "summary"
+        ]
       }
     }
   }

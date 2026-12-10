@@ -34,7 +34,7 @@ prompt — which is the whole point.
 
 ### The tests that cover it
 
-![pytest, 29 passing](demo/tests-passing.png)
+![pytest, 76 passing](demo/tests-passing.png)
 
 ## The two modes
 
@@ -99,7 +99,7 @@ caller agent  ──speaks──▶  receptionist agent  ──webhook tools─�
 - The **caller agent** rings up on behalf of a customer, carrying a goal and that customer's
   name and number. It has exactly one tool, `hang_up`, and it is only allowed to use it once a
   booking exists — so it cannot end the call before the job is done.
-- The **receptionist agent** is `prompts/receptionist.md` with the same five webhook tools from
+- The **receptionist agent** is `prompts/receptionist.md` with the same ten webhook tools from
   `agent/tools.json` that the telephone path uses, hitting the same routes with the same
   `x-api-key`.
 
@@ -141,14 +141,98 @@ was worth fixing at the boundary rather than in a prompt.
 
 | What the model did | What now stops it |
 |---|---|
-| Booked `2026-12-13`, a Sunday, that nothing had offered | `is_free_slot` rejects any time outside the offered grid → `not_bookable` |
+| Booked `2026-12-13`, a Sunday, that nothing had offered | `slot_problem` rejects any time outside the offered grid → `closed_that_day` |
 | Sent `customer_name: "Your Name"` and `phone: "phone number"` | The phone must be dialable, or the tool returns 422 and the agent has to ask |
 | Copied the example number out of a tool description | No tool description contains a number to copy |
 | Named the wrong weekday for a correct date | `check_availability` returns a `spoken` label to read out, so the agent never does date arithmetic |
 | Offered eight consecutive slots on one day | Availability is spread, at most `SLOTS_PER_DAY` per day |
+| Said "I've booked you an appointment" before calling any tool | The engine takes the claim back if no `appointment_id` exists |
+| Sent the spoken label where the ISO `start` belonged, then looped on the 422 forever | `start` is validated in the handler and refused with `bad_start` and an example |
 
 Guardrails in the prompt are advice. Guardrails in the API and in the schema are the ones that
 hold, whatever is driving the conversation.
+
+## The awkward calls
+
+Booking a clean, cooperative appointment is the easy half. These are the cases that decide
+whether a receptionist is usable, and each one is answered in the tool layer or the schema
+rather than in the prompt, so it holds whatever model is driving.
+
+**The caller goes quiet.** The engine counts consecutive turns with nothing in them. The first
+gets "Are you still there?", and on the `DUET_SILENCE_PROMPTS`-th the clinic says goodbye and
+hangs up instead of looping until the turn limit.
+
+**They ask for a doctor who does not work here.** `find_provider` matches the name against real
+staff, trigram-fuzzy so "doctor osei" and "Osei" both land. When nobody matches, the refusal
+carries the actual staff list so the agent can offer someone instead of improvising. Booking with
+an unknown name is refused outright.
+
+**They want a procedure that needs a specialist.** `services` carries a duration and the set of
+clinicians who perform it. Ask for a root canal and you are offered 90-minute slots with the
+endodontist only; ask for a cleaning and you get 30 minutes with the hygienist. Asking the wrong
+clinician for a treatment comes back `provider_cannot_do_service`.
+
+**They ask for a time that cannot exist.** Every refusal names one reason, and every reason has
+a sentence the agent reads out:
+
+| Status | What the caller hears |
+|---|---|
+| `in_the_past` | that time has already gone |
+| `too_soon` | we need a little more notice than that |
+| `closed_that_day` | we are closed that day |
+| `outside_business_hours` | that falls outside our opening hours |
+| `not_a_slot_time` | we start appointments on the hour and the half hour |
+| `bad_start` | (to the agent) send the slot's start value, not the words you read out |
+| `provider_busy` | they are already booked at that time |
+| `patient_double_booked` | you already have an appointment at that time |
+| `provider_cannot_do_service` | that clinician does not do that treatment |
+| `service_not_offered` | that is not something we offer |
+| `unknown_provider` | we do not have anyone here by that name |
+
+A long treatment is never offered too close to closing: a 90-minute root canal can start at 14:30
+on a Friday when they shut at 16:00, and not at 15:30.
+
+**They say a day instead of a date.** The model is told it cannot work out dates and must send
+the caller's exact words to `resolve_when`. `dateparser` does most of it, with a thin layer for
+the British forms it misses:
+
+| What they said | What it resolves to, on Thursday 10 December |
+|---|---|
+| the Tuesday after next | Tuesday 22 December |
+| a week on Thursday | Thursday 24 December |
+| Tuesday week | Tuesday 22 December |
+| the day after tomorrow | Saturday 12 December |
+| next Tuesday | Tuesday 15 December, flagged to read back |
+| whenever / sometime soon | `unclear`, so the agent asks again |
+
+Anything genuinely ambiguous comes back with `confirm: true` and the agent has to say the date
+back and get a yes. "Next Tuesday" means different things to different people, and guessing it
+silently is how someone misses an appointment.
+
+**They announce a booking that never happened.** The worst failure in this domain is not a
+refusal, it is a caller who hangs up believing they have an appointment. The prompt forbids
+claiming a booking before the tool returns; running it showed the model doing it anyway. So the
+engine checks: if a reply claims a booking and no `appointment_id` exists, the claim is replaced
+with "I have not got that in the diary yet" and counted in `false_claims`. A real booking is
+announced normally.
+
+**They send the wrong field back.** Each slot has a `spoken` label to read out and a `start`
+value to send. A small model confuses them. That used to produce a raw pydantic 422 the agent
+could not act on, and it looped on it until the call ran out of turns. `start` is now accepted as
+text and validated in the handler, so a confused agent gets `bad_start` with the field it should
+have sent and an example of the shape — an error it can recover from in one turn. Optional
+fields sent as an empty string are read as absent for the same reason: a model that fills in
+`on_date: ""` should get slots, not a schema error it cannot parse.
+
+**Beyond the above.** Overlap is enforced per provider and per patient by two GiST exclusion
+constraints, so the clinic can run four chairs at once but neither a dentist nor a patient can be
+in two places at the same moment. Opening hours live in a table with a row per weekday, holidays
+live in `closures`, and everything is evaluated in `CLINIC_TIMEZONE` rather than in whatever the
+database server happens to be set to. `book_appointment` takes an `idempotency_key`, so an agent
+that retries a call it already made gets the same appointment back rather than a second booking.
+And if a caller mentions bleeding that will not stop, facial swelling, trouble breathing or
+swallowing, or a knocked-out tooth, the engine escalates and ends the call before the
+receptionist model gets a turn — that one is deliberately not left to the model to notice.
 
 ## Setup
 
@@ -217,9 +301,11 @@ newer ones by hand. They are written to be safe to re-run:
 docker compose exec -T postgres psql -U voice -d voice -v ON_ERROR_STOP=1 < sql/003_booking_integrity.sql
 ```
 
-`003` is what makes double-booking impossible: it adds a maintained `appointments.ends_at`, an
-exclusion constraint over it, and `is_free_slot`. It will refuse to apply if the appointments
-already in the table overlap each other — resolve those first, which is the point.
+`003` is what makes double-booking impossible: it adds a maintained `appointments.ends_at` and
+an exclusion constraint over it. `004` splits that constraint per provider and adds a second
+one per patient, alongside the staff, services, opening hours and closures tables; `005`
+rebuilds `free_slots` around them and adds `slot_problem`. They will refuse to apply if the
+appointments already in the table overlap each other — resolve those first, which is the point.
 
 ### 2. Expose this API over HTTPS
 
@@ -332,7 +418,7 @@ What it configures, so you do not have to click through it:
 |---|---|---|
 | `prompt` | rendered `prompts/<name>.md` | your script |
 | `llm` | `claude-sonnet-5` | change in `scripts/setup_agent.py` |
-| `tools` | five webhook tools pointing at this API | with the `x-api-key` header |
+| `tools` | ten webhook tools pointing at this API | with the `x-api-key` header |
 | `tts.voice_id` | `VOICE_ID` constant | swap for any voice id |
 | audio format | `ulaw_8000` proxy / `pcm_16000` direct | must match the transport |
 | `overrides.agent.first_message` | **true** | see below |
@@ -594,14 +680,18 @@ This is the part you are meant to edit:
   `scripts/duet.py` and `POST /duet`; nothing uploads it to ElevenLabs.
 - `agent/tools.json` — add a tool here and an endpoint in `app/tools.py` to match. This one file
   is the only tool definition: the ElevenLabs agent and the agent-to-agent path both read it.
-- `sql/003_booking_integrity.sql` — `free_slots` hardcodes Mon–Fri 09:00–17:00 UTC. Change the
-  `where` clause for different hours, or a different timezone. Changing the hours here changes
-  what `is_free_slot` accepts too, because it is defined in terms of `free_slots`.
+- The `providers`, `services` and `provider_services` tables — who works there, what they treat,
+  how long each treatment takes. Seeded in `sql/004_clinic.sql`; these are rows, not code, so a
+  different clinic is an `insert`, not an edit.
+- `business_hours` — one row per weekday, so Saturday can close at one. `closures` — one row per
+  holiday. Both are read by `free_slots` and `slot_problem`, so changing a row changes what the
+  agent offers and what it refuses, together.
 - `.env` — `REMINDER_LEAD_MINUTES` (how far ahead to call), `ANSWER_WINDOW_SECONDS` (how long
   to wait for the post-call webhook), `RETRY_GAP_SECONDS`, `MAX_CALL_ATTEMPTS`,
-  `SLOT_MINUTES` (appointment length), `BOOKING_LEAD_MINUTES` (how soon a slot may be offered),
-  `SLOTS_PER_DAY` (how many times to offer per day), and `DUET_MODEL` / `DUET_BASE_URL` /
-  `DUET_MAX_TURNS` / `DUET_BUSINESS_NAME` for agent-to-agent calls.
+  `SLOT_MINUTES` (the booking grid), `BOOKING_LEAD_MINUTES` (how soon a slot may be offered),
+  `SLOTS_PER_DAY` (how many times to offer per day), `CLINIC_TIMEZONE` (the zone opening hours
+  are read in), and `DUET_MODEL` / `DUET_BASE_URL` / `DUET_MAX_TURNS` / `DUET_BUSINESS_NAME` /
+  `DUET_SILENCE_PROMPTS` for agent-to-agent calls.
 
 Nothing else should need touching to change industry.
 
@@ -612,8 +702,9 @@ Nothing else should need touching to change industry.
 .venv/Scripts/python -m pytest
 ```
 
-29 tests, about 20 seconds. `docker compose up -d` must be running: `tests/test_db.py` and
-`tests/test_duet.py` use the real Postgres and `tests/test_workflow.py` the real Temporal. No
+76 tests, about 30 seconds. `docker compose up -d` must be running: `tests/test_db.py`,
+`tests/test_duet.py` and `tests/test_edge_cases.py` use the real Postgres and
+`tests/test_workflow.py` the real Temporal. No
 test needs a model, a phone number or an ElevenLabs key. Every test that writes an appointment
 books a real free slot under a unique phone number and cancels it afterwards, so the suite is
 repeatable against a database that already has bookings in it.
@@ -624,9 +715,20 @@ repeatable against a database that already has bookings in it.
   availability, the confirm → reschedule → cancel → lookup round trip, and inbound TwiML
   attaching a known caller's appointment.
 - `tests/test_duet.py` — the guardrails that stop a model writing nonsense into the appointment
-  book (a Sunday, an out-of-hours time, an undialable number, the same slot twice), that every
-  tool in `agent/tools.json` maps to a real authenticated route, and one whole agent-to-agent
-  call driven by a scripted model so it runs in milliseconds rather than minutes.
+  book (a Sunday, an out-of-hours time, an undialable number, one provider booked twice over),
+  that every tool in `agent/tools.json` maps to a real authenticated route, and one whole
+  agent-to-agent call driven by a scripted model so it runs in milliseconds rather than minutes.
+- `tests/test_edge_cases.py` — the awkward calls: a caller who goes silent and one who comes
+  back, a doctor who does not work there, a treatment that needs a specialist, a long treatment
+  against closing time, nine ways of saying a date, a retried booking, a patient in two chairs,
+  two patients sharing a time with different clinicians, urgent symptoms cutting the call
+  short no matter what the model wanted to do next, a spoken label sent where an ISO start
+  belonged, and a booking announced that was never made.
+
+Five of these were checked by breaking the code on purpose and confirming the test caught it:
+removing the silence counter, letting the model decide about emergencies, swapping the
+per-provider exclusion constraint back for the old global one, dropping the false-booking
+guard, and making `start` a strict datetime again. All five failed as they should.
 - `tests/test_workflow.py` — the reminder stops calling once confirmed, gives up after the
   configured attempts, ends its answer-wait early when the post-call webhook signals, and dials
   exactly once per attempt even when the dial fails, so a retry can never ring a customer twice.
@@ -708,8 +810,10 @@ line after it is the same failure retrying.
 - The appointment book is defended in the database, not in the prompt. `appointments` carries an
   exclusion constraint over `tstzrange(starts_at, ends_at)` for active appointments, so two
   overlapping bookings cannot exist however they are attempted — a race between two callers
-  included. `book_appointment` and `reschedule_appointment` additionally refuse any time that
-  `is_free_slot` does not offer, and refuse a phone number that could not be dialled.
+  included. The constraints are per provider and per patient, so parallel chairs are allowed
+  but nobody is ever in two of them. `book_appointment` and `reschedule_appointment`
+  additionally refuse any time `slot_problem` names a reason for, and refuse a phone number
+  that could not be dialled.
 - The post-call webhook verifies the ElevenLabs HMAC (`t=…,v0=…` over `"{t}.{body}"`) and
   rejects anything older than 30 minutes. Unsigned requests are refused, so the signing secret
   is not optional.

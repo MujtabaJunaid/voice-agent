@@ -33,9 +33,13 @@ def pool() -> asyncpg.Pool:
 async def get_appointment(appointment_id: int) -> dict[str, Any] | None:
     row = await pool().fetchrow(
         """
-        select id, customer_name, phone, starts_at, ends_at, duration_minutes, status, notes
-        from appointments
-        where id = $1
+        select a.id, a.customer_name, a.phone, a.starts_at, a.ends_at, a.duration_minutes,
+               a.status, a.notes, a.provider_id, a.service_id,
+               pr.spoken_name as provider_name, s.spoken_name as service_name
+        from appointments a
+        left join providers pr on pr.id = a.provider_id
+        left join services s on s.id = a.service_id
+        where a.id = $1
         """,
         appointment_id,
     )
@@ -43,22 +47,41 @@ async def get_appointment(appointment_id: int) -> dict[str, Any] | None:
 
 
 async def create_appointment(
-    customer_name: str, phone: str, starts_at: datetime, duration_minutes: int | None = None
+    customer_name: str,
+    phone: str,
+    starts_at: datetime,
+    duration_minutes: int | None = None,
+    provider_id: int | None = None,
+    service_id: int | None = None,
+    idempotency_key: str | None = None,
 ) -> int | None:
     try:
         return await pool().fetchval(
             """
-            insert into appointments (customer_name, phone, starts_at, duration_minutes)
-            values ($1, $2, $3, $4)
+            insert into appointments
+                (customer_name, phone, starts_at, duration_minutes, provider_id, service_id,
+                 idempotency_key)
+            values ($1, $2, $3, $4, coalesce($5, (select min(id) from providers)), $6, $7)
             returning id
             """,
             customer_name,
             phone,
             starts_at,
             duration_minutes or settings().slot_minutes,
+            provider_id,
+            service_id,
+            idempotency_key,
         )
     except asyncpg.ExclusionViolationError:
         return None
+    except asyncpg.UniqueViolationError:
+        return await appointment_for_key(idempotency_key) if idempotency_key else None
+
+
+async def appointment_for_key(idempotency_key: str) -> int | None:
+    return await pool().fetchval(
+        "select id from appointments where idempotency_key = $1", idempotency_key
+    )
 
 
 async def set_appointment_status(appointment_id: int, status: str) -> bool:
@@ -98,29 +121,107 @@ async def find_appointment_by_phone(phone: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-async def free_slots(days: int, limit: int = 6) -> list[datetime]:
+async def free_slots(
+    days: int,
+    limit: int = 6,
+    service_id: int | None = None,
+    provider_id: int | None = None,
+    on_or_after: datetime | None = None,
+    part_of_day: str | None = None,
+) -> list[dict[str, Any]]:
     config = settings()
-    start = datetime.now(timezone.utc)
+    start = on_or_after or datetime.now(timezone.utc)
     rows = await pool().fetch(
-        "select slot from free_slots($1, $2, $3, $4, $5, $6)",
+        """
+        select slot, provider_id, provider_name, duration_minutes
+        from free_slots($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        """,
         start,
         start + timedelta(days=days),
+        config.clinic_timezone,
+        service_id,
+        provider_id,
         config.slot_minutes,
         config.booking_lead_minutes,
         limit,
         config.slots_per_day,
+        part_of_day if part_of_day in ("morning", "afternoon") else None,
     )
-    return [row["slot"] for row in rows]
+    return [dict(row) for row in rows]
 
 
-async def slot_is_free(at: datetime) -> bool:
+async def slot_problem(
+    at: datetime,
+    service_id: int | None = None,
+    provider_id: int | None = None,
+    phone: str | None = None,
+) -> str | None:
     config = settings()
     return await pool().fetchval(
-        "select is_free_slot($1, $2, $3)",
+        "select slot_problem($1, $2, $3, $4, $5, $6, $7)",
         at,
+        config.clinic_timezone,
+        service_id,
+        provider_id,
+        phone,
         config.slot_minutes,
         config.booking_lead_minutes,
     )
+
+
+async def match_provider(name: str) -> list[dict[str, Any]]:
+    rows = await pool().fetch(
+        "select id, full_name, spoken_name from match_provider($1)", name
+    )
+    return [dict(row) for row in rows]
+
+
+async def match_service(name: str) -> list[dict[str, Any]]:
+    rows = await pool().fetch(
+        "select id, name, spoken_name, duration_minutes from match_service($1)", name
+    )
+    return [dict(row) for row in rows]
+
+
+async def list_providers() -> list[dict[str, Any]]:
+    rows = await pool().fetch(
+        """
+        select pr.id, pr.full_name, pr.spoken_name, pr.role,
+               coalesce(array_agg(s.name order by s.name) filter (where s.id is not null), '{}')
+                   as services
+        from providers pr
+        left join provider_services ps on ps.provider_id = pr.id
+        left join services s on s.id = ps.service_id and s.active
+        where pr.active
+        group by pr.id
+        order by pr.id
+        """
+    )
+    return [dict(row) for row in rows]
+
+
+async def list_services() -> list[dict[str, Any]]:
+    rows = await pool().fetch(
+        """
+        select s.id, s.name, s.spoken_name, s.duration_minutes,
+               coalesce(array_agg(pr.spoken_name order by pr.id)
+                   filter (where pr.id is not null), '{}') as providers
+        from services s
+        left join provider_services ps on ps.service_id = s.id
+        left join providers pr on pr.id = ps.provider_id and pr.active
+        where s.active
+        group by s.id
+        order by s.name
+        """
+    )
+    return [dict(row) for row in rows]
+
+
+async def opening_hours() -> list[dict[str, Any]]:
+    rows = await pool().fetch(
+        "select weekday, opens::text, closes::text from business_hours order by weekday"
+    )
+    return [dict(row) for row in rows]
 
 
 async def record_call(
