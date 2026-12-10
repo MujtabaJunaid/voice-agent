@@ -19,6 +19,8 @@ async def main() -> None:
     await db.connect()
     try:
         appointment_id = await db.create_appointment(name, phone, starts_at)
+        if appointment_id is None:
+            raise SystemExit(f"{starts_at.isoformat()} overlaps an existing appointment")
         workflow = await workflows.start_reminder(appointment_id)
     finally:
         await db.disconnect()

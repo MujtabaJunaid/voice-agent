@@ -1,6 +1,7 @@
 asyncpg==0.32.0
 elevenlabs==2.75.0
 fastapi==0.162.0
+httpx==0.28.1
 pydantic-settings==2.16.2
 python-multipart==0.0.33
 temporalio==1.35.0

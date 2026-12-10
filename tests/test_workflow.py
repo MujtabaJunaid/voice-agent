@@ -107,6 +107,37 @@ async def test_gives_up_after_the_configured_attempts(client):
     assert gave_up == [7]
 
 
+async def test_a_failed_dial_is_never_redialled_and_does_not_kill_the_reminder(client):
+    queue = f"test-{uuid.uuid4()}"
+    placed: list[int] = []
+    gave_up: list[int] = []
+
+    @activity.defn(name="load_appointment")
+    async def load_appointment(appointment_id: int) -> workflows.AppointmentView:
+        return due_now("scheduled")
+
+    @activity.defn(name="place_call")
+    async def place_call(request: workflows.CallRequest) -> str:
+        placed.append(request.attempt)
+        raise RuntimeError("the carrier refused the call")
+
+    @activity.defn(name="mark_no_response")
+    async def mark_no_response(appointment_id: int) -> None:
+        gave_up.append(appointment_id)
+
+    async with worker_for(client, queue, load_appointment, place_call, mark_no_response):
+        result = await client.execute_workflow(
+            workflows.ReminderWorkflow.run,
+            workflows.ReminderInput(appointment_id=11, lead_minutes=0, **FAST),
+            id=f"reminder-dial-fails-{uuid.uuid4()}",
+            task_queue=queue,
+        )
+
+    assert result == "no_response"
+    assert placed == [1, 2, 3]
+    assert gave_up == [11]
+
+
 async def test_post_call_signal_ends_the_answer_wait(client):
     queue = f"test-{uuid.uuid4()}"
     placed = asyncio.Event()

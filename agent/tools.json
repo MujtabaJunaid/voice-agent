@@ -2,7 +2,7 @@
   {
     "type": "webhook",
     "name": "check_availability",
-    "description": "List real open appointment slots. Call this before offering any time to the caller. Never invent a slot.",
+    "description": "List real open appointment slots. Call this before offering any time to the caller. Never invent a slot. Each slot has a 'spoken' label to read out loud and a 'start' value to pass to book_appointment or reschedule_appointment - read the 'spoken' label and never work out the day or date yourself.",
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/check_availability",
       "method": "POST",
@@ -16,6 +16,28 @@
           }
         },
         "required": []
+      }
+    }
+  },
+  {
+    "type": "webhook",
+    "name": "book_appointment",
+    "description": "Book a brand new appointment into a slot that check_availability returned. Requires the caller's real name and phone number, never a placeholder. Returns slot_taken if someone else took it first, or not_bookable if the time was not one check_availability offered; either way call check_availability again and offer a different time.",
+    "api_schema": {
+      "url": "https://{{PUBLIC_HOST}}/tools/book_appointment",
+      "method": "POST",
+      "request_headers": { "x-api-key": "{{TOOL_API_KEY}}" },
+      "request_body_schema": {
+        "type": "object",
+        "properties": {
+          "customer_name": { "type": "string", "description": "The caller's full name, exactly as they said it." },
+          "phone": { "type": "string", "description": "The caller's own phone number, exactly as they said it, country code included. Never invent one and never copy an example - if the caller has not given you a number, ask for it instead of calling this tool." },
+          "start": {
+            "type": "string",
+            "description": "The 'start' value of the chosen slot, copied character for character from check_availability."
+          }
+        },
+        "required": ["customer_name", "phone", "start"]
       }
     }
   },
@@ -50,7 +72,7 @@
           "appointment_id": { "type": "integer", "description": "The appointment_id for this call." },
           "new_start": {
             "type": "string",
-            "description": "The chosen slot, copied exactly from check_availability (ISO 8601)."
+            "description": "The 'start' value of the chosen slot, copied character for character from check_availability."
           }
         },
         "required": ["appointment_id", "new_start"]
@@ -77,7 +99,7 @@
   {
     "type": "webhook",
     "name": "lookup_appointment",
-    "description": "Find an inbound caller's next appointment by phone number in E.164 form.",
+    "description": "Find an inbound caller's next appointment by their phone number.",
     "api_schema": {
       "url": "https://{{PUBLIC_HOST}}/tools/lookup_appointment",
       "method": "POST",
@@ -85,7 +107,7 @@
       "request_body_schema": {
         "type": "object",
         "properties": {
-          "phone": { "type": "string", "description": "Caller phone number in E.164 form, e.g. +14155551234." }
+          "phone": { "type": "string", "description": "The phone number the caller is ringing from or gives you, digit for digit, country code included." }
         },
         "required": ["phone"]
       }

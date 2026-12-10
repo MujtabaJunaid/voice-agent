@@ -1,7 +1,16 @@
 # voice-agent
 
-An appointment-reminder voice agent on Twilio + ElevenLabs Agents, with Temporal deciding when
-calls happen. One flag switches between the two architectures that actually exist for this stack.
+An appointment voice agent on Twilio + ElevenLabs Agents, with Temporal deciding when calls
+happen. One flag switches between the two architectures that actually exist for this stack.
+
+It books, confirms, reschedules and cancels, inbound or outbound. The appointment book is the
+source of truth: Postgres refuses to double-book, and the booking tools refuse any time the
+clinic does not actually offer, so a model that invents a slot cannot write one.
+
+There is also a third path that needs no phone, no tunnel and no ElevenLabs account at all:
+[two agents call each other](#agent-to-agent-calls) and the booking lands in the same database.
+That is how the flow is tested and demonstrated end to end without a human on either end of
+the line.
 
 ## The two modes
 
@@ -24,8 +33,18 @@ code that branches.
 
 ## Cost
 
-About **$72/month** to run: $22 ElevenLabs membership plus ~$50 of Twilio credit, which covers
-roughly 1,000 US-to-US minutes. Temporal and Postgres are self-hosted here, so they are free.
+Reckon on about **$150/month** for roughly 1,000 US-to-US minutes, not the $72 the ElevenLabs
+entry tier suggests:
+
+| | Cost | Why |
+|---|---|---|
+| ElevenLabs | ~$99 | The $22 Creator plan includes only ~275 agent minutes. Pro covers ~1,238; overage runs ~$0.08/min |
+| LLM | ~$30 | Billed separately from the agent minutes |
+| Twilio | ~$20 | ~1,000 US-to-US minutes of the ~$50 credit |
+
+Temporal and Postgres are self-hosted here, so they are free. International destinations bill at
+several times the US rate — see **4c**. The agent-to-agent path costs nothing: it runs on a local
+model.
 
 ## What runs where
 
@@ -39,6 +58,73 @@ Temporal never touches audio. It owns one question: *should a call exist right n
 until an hour before the appointment, places the call, waits ten minutes for the post-call
 webhook, re-reads the appointment, and tries again twice more before marking `no_response`.
 Restart the worker mid-wait and the timer survives — that is the whole reason it is here.
+
+## Agent-to-agent calls
+
+Everything above needs a paid ElevenLabs plan, a Twilio number, a public tunnel and a human to
+pick up the phone. None of that is needed to exercise the thing that actually matters — whether
+the agent can take a booking and get it into the database correctly.
+
+So there is a second kind of call where **both ends are agents**:
+
+```
+caller agent  ──speaks──▶  receptionist agent  ──webhook tools──▶  this API ──▶ Postgres
+   (wants a slot)              (same prompt, same tools)
+```
+
+- The **caller agent** rings up on behalf of a customer, carrying a goal and that customer's
+  name and number. It has exactly one tool, `hang_up`, and it is only allowed to use it once a
+  booking exists — so it cannot end the call before the job is done.
+- The **receptionist agent** is `prompts/receptionist.md` with the same five webhook tools from
+  `agent/tools.json` that the telephone path uses, hitting the same routes with the same
+  `x-api-key`.
+
+Only the transport differs. The prompts, the tools, the validation and the database are the real
+ones, so a duet that books an appointment proves the booking flow works. Both brains run on a
+local model through Ollama, so a call costs nothing and needs no API key.
+
+```bash
+ollama pull llama3.2:3b
+.venv/Scripts/python scripts/duet.py
+```
+
+The call is written to `demo/`: the transcript as Markdown and JSON, an MP3 with a different
+voice for each agent, and an MP4 with the words on screen. `--no-record` keeps just the
+transcript; `--goal`, `--name` and `--phone` change what the caller is after. The recording
+needs ffmpeg and Windows SAPI — without them the transcript is still written and the booking
+still happens.
+
+`POST /duet` does the same thing over HTTP and returns the transcript, which is the useful shape
+for replaying a scenario against an edited prompt:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/duet -H "x-api-key: $TOOL_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"goal": "Move my cleaning to the afternoon", "caller_name": "Ada Lovelace",
+       "caller_phone": "+441632960123"}'
+```
+
+A recorded call is checked in under `demo/` — see [demo/README.md](demo/README.md).
+
+These calls are stored exactly like phone calls, with `calls.mode = 'duet'`, so the same queries
+in **5c** show them.
+
+### Why a tiny local model is the right test
+
+`llama3.2:3b` is far weaker than the model that would answer a real phone. That is the point: it
+hallucinates in all the ways a production model occasionally will, and each thing it got wrong
+was worth fixing at the boundary rather than in a prompt.
+
+| What the model did | What now stops it |
+|---|---|
+| Booked `2026-12-13`, a Sunday, that nothing had offered | `is_free_slot` rejects any time outside the offered grid → `not_bookable` |
+| Sent `customer_name: "Your Name"` and `phone: "phone number"` | The phone must be dialable, or the tool returns 422 and the agent has to ask |
+| Copied the example number out of a tool description | No tool description contains a number to copy |
+| Named the wrong weekday for a correct date | `check_availability` returns a `spoken` label to read out, so the agent never does date arithmetic |
+| Offered eight consecutive slots on one day | Availability is spread, at most `SLOTS_PER_DAY` per day |
+
+Guardrails in the prompt are advice. Guardrails in the API and in the schema are the ones that
+hold, whatever is driving the conversation.
 
 ## Setup
 
@@ -97,7 +183,19 @@ docker compose up -d
 python -m venv .venv && .venv/Scripts/python -m pip install -r requirements.txt
 ```
 
-Postgres applies `sql/` on first boot. Temporal's UI is at http://localhost:8233.
+Postgres applies `sql/` on first boot, in filename order. Temporal's UI is at
+http://localhost:8233.
+
+If you already have a volume from an earlier version, the files are not re-applied — apply the
+newer ones by hand. They are written to be safe to re-run:
+
+```bash
+docker compose exec -T postgres psql -U voice -d voice -v ON_ERROR_STOP=1 < sql/003_booking_integrity.sql
+```
+
+`003` is what makes double-booking impossible: it adds a maintained `appointments.ends_at`, an
+exclusion constraint over it, and `is_free_slot`. It will refuse to apply if the appointments
+already in the table overlap each other — resolve those first, which is the point.
 
 ### 2. Expose this API over HTTPS
 
@@ -178,7 +276,8 @@ running proxy mode at volume.
 create it, and copy it immediately — it is shown **once**. Put it in `.env` as
 `ELEVENLABS_API_KEY`.
 
-You need a paid plan for phone calls. The $22/month tier is the one the **Cost** figure assumes.
+You need a paid plan for phone calls. The $22/month Creator tier is enough to prove the thing
+works, but it only includes around 275 agent minutes — see **Cost** before planning on it.
 
 #### 3b. Tool secret
 
@@ -467,11 +566,18 @@ This is the part you are meant to edit:
 - `prompts/reminder.md` — the outbound script. Re-run `scripts/setup_agent.py reminder` after.
 - `prompts/receptionist.md` — the inbound script. `scripts/setup_agent.py receptionist`.
 - `BUSINESS_NAME` and `VOICE_ID` at the top of `scripts/setup_agent.py`.
-- `agent/tools.json` — add a tool here and an endpoint in `app/tools.py` to match.
-- `sql/001_schema.sql` — `free_slots` hardcodes Mon–Fri 09:00–17:00 UTC. Change the `where`
-  clause for different hours, or a different timezone.
+- `prompts/caller.md` — the agent that rings *in* during an agent-to-agent call. Only used by
+  `scripts/duet.py` and `POST /duet`; nothing uploads it to ElevenLabs.
+- `agent/tools.json` — add a tool here and an endpoint in `app/tools.py` to match. This one file
+  is the only tool definition: the ElevenLabs agent and the agent-to-agent path both read it.
+- `sql/003_booking_integrity.sql` — `free_slots` hardcodes Mon–Fri 09:00–17:00 UTC. Change the
+  `where` clause for different hours, or a different timezone. Changing the hours here changes
+  what `is_free_slot` accepts too, because it is defined in terms of `free_slots`.
 - `.env` — `REMINDER_LEAD_MINUTES` (how far ahead to call), `ANSWER_WINDOW_SECONDS` (how long
-  to wait for the post-call webhook), `RETRY_GAP_SECONDS`, `MAX_CALL_ATTEMPTS`.
+  to wait for the post-call webhook), `RETRY_GAP_SECONDS`, `MAX_CALL_ATTEMPTS`,
+  `SLOT_MINUTES` (appointment length), `BOOKING_LEAD_MINUTES` (how soon a slot may be offered),
+  `SLOTS_PER_DAY` (how many times to offer per day), and `DUET_MODEL` / `DUET_BASE_URL` /
+  `DUET_MAX_TURNS` / `DUET_BUSINESS_NAME` for agent-to-agent calls.
 
 Nothing else should need touching to change industry.
 
@@ -482,18 +588,26 @@ Nothing else should need touching to change industry.
 .venv/Scripts/python -m pytest
 ```
 
-17 tests, about 17 seconds. `docker compose up -d` must be running: `tests/test_db.py` uses the
-real Postgres and `tests/test_workflow.py` the real Temporal.
+29 tests, about 20 seconds. `docker compose up -d` must be running: `tests/test_db.py` and
+`tests/test_duet.py` use the real Postgres and `tests/test_workflow.py` the real Temporal. No
+test needs a model, a phone number or an ElevenLabs key. Every test that writes an appointment
+books a real free slot under a unique phone number and cancels it afterwards, so the suite is
+repeatable against a database that already has bookings in it.
 
 - `tests/test_core.py` — webhook HMAC (valid, tampered, stale, missing), tool auth, TwiML
   parameter escaping, health.
 - `tests/test_db.py` — availability only returns business hours, booking a slot removes it from
   availability, the confirm → reschedule → cancel → lookup round trip, and inbound TwiML
   attaching a known caller's appointment.
+- `tests/test_duet.py` — the guardrails that stop a model writing nonsense into the appointment
+  book (a Sunday, an out-of-hours time, an undialable number, the same slot twice), that every
+  tool in `agent/tools.json` maps to a real authenticated route, and one whole agent-to-agent
+  call driven by a scripted model so it runs in milliseconds rather than minutes.
 - `tests/test_workflow.py` — the reminder stops calling once confirmed, gives up after the
-  configured attempts, and ends its answer-wait early when the post-call webhook signals. The
-  retry timings come from `ReminderInput`, so these run with one-second gaps instead of thirty
-  minutes.
+  configured attempts, ends its answer-wait early when the post-call webhook signals, and dials
+  exactly once per attempt even when the dial fails, so a retry can never ring a customer twice.
+  The retry timings come from `ReminderInput`, so these run with one-second gaps instead of
+  thirty minutes.
 
 Two things worth knowing if you extend the workflow: Temporal's default converter cannot
 deserialize `SomeDataclass | None`, nor a `datetime` field inside a dataclass. Keep activity
@@ -563,8 +677,15 @@ line after it is the same failure retrying.
 
 ## Security notes
 
-- Every tool endpoint requires `x-api-key`. Without it the agent's tools are an open write API
-  on your appointment book.
+- Every tool endpoint requires `x-api-key`, compared in constant time, and so do
+  `POST /duet` and `POST /appointments/{id}/schedule-reminder`. Without that the agent's tools
+  are an open write API on your appointment book, and anyone who finds the tunnel can make it
+  place phone calls.
+- The appointment book is defended in the database, not in the prompt. `appointments` carries an
+  exclusion constraint over `tstzrange(starts_at, ends_at)` for active appointments, so two
+  overlapping bookings cannot exist however they are attempted — a race between two callers
+  included. `book_appointment` and `reschedule_appointment` additionally refuse any time that
+  `is_free_slot` does not offer, and refuse a phone number that could not be dialled.
 - The post-call webhook verifies the ElevenLabs HMAC (`t=…,v0=…` over `"{t}.{body}"`) and
   rejects anything older than 30 minutes. Unsigned requests are refused, so the signing secret
   is not optional.

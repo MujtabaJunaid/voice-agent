@@ -33,6 +33,15 @@ class Settings(BaseSettings):
     retry_gap_seconds: int = 1800
     max_call_attempts: int = 3
 
+    slot_minutes: int = 30
+    booking_lead_minutes: int = 120
+    slots_per_day: int = 2
+
+    duet_base_url: str = "http://localhost:11434"
+    duet_model: str = "llama3.2:3b"
+    duet_max_turns: int = 14
+    duet_business_name: str = "Northside Dental"
+
 
 @lru_cache
 def settings() -> Settings:

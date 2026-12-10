@@ -78,11 +78,14 @@ async def post_call(request: Request) -> dict[str, str]:
         appointment_id=appointment_id,
     )
 
-    for index, turn in enumerate(data.get("transcript") or []):
-        role = "agent" if turn.get("role") == "agent" else "user"
-        message = turn.get("message")
-        if message:
-            await db.add_turn(conversation_id, role, index, message)
+    await db.replace_transcript(
+        conversation_id,
+        [
+            ("agent" if turn.get("role") == "agent" else "user", turn["message"])
+            for turn in data.get("transcript") or []
+            if turn.get("message")
+        ],
+    )
 
     await db.finish_call(conversation_id, data.get("metadata") or {}, data.get("analysis") or {})
 

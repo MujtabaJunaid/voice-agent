@@ -17,11 +17,13 @@ from . import db, elevenlabs
 log = logging.getLogger(__name__)
 router = APIRouter()
 
+KEEPALIVE_SECONDS = 15
+
 _listeners: dict[str, set[asyncio.Queue]] = {}
 
 
 def publish(conversation_id: str, event: dict[str, Any]) -> None:
-    for queue in _listeners.get(conversation_id, set()):
+    for queue in list(_listeners.get(conversation_id, ())):
         queue.put_nowait(event)
 
 
@@ -77,15 +79,16 @@ async def _agent_to_caller(
 
         elif kind in ("user_transcript", "agent_response"):
             if kind == "user_transcript":
-                payload = message["user_transcription_event"]
-                role, text = "user", payload["user_transcript"]
+                role = "user"
+                text = message["user_transcription_event"]["user_transcript"]
             else:
-                payload = message["agent_response_event"]
-                role, text = "agent", payload["agent_response"]
+                role = "agent"
+                text = message["agent_response_event"]["agent_response"]
             conversation_id = state.get("conversation_id")
-            if conversation_id:
-                await db.add_turn(conversation_id, role, payload["event_id"], text)
+            if conversation_id and text:
+                await db.add_turn(conversation_id, role, state["seq"], text)
                 publish(conversation_id, {"role": role, "text": text})
+                state["seq"] += 1
 
 
 @router.websocket("/media")
@@ -101,6 +104,7 @@ async def media(twilio_ws: WebSocket) -> None:
         "appointment_id": int(appointment_id) if appointment_id else None,
         "attempt": int(parameters.get("attempt", 1)),
         "direction": parameters.get("direction", "inbound"),
+        "seq": 0,
     }
 
     variables = {
@@ -143,12 +147,20 @@ async def live(conversation_id: str) -> StreamingResponse:
 
     async def stream() -> AsyncIterator[str]:
         try:
+            for turn in await db.transcript(conversation_id):
+                yield f"data: {json.dumps(turn)}\n\n"
             while True:
-                event = await queue.get()
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=KEEPALIVE_SECONDS)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
                 yield f"data: {json.dumps(event)}\n\n"
         finally:
-            _listeners[conversation_id].discard(queue)
-            if not _listeners[conversation_id]:
-                del _listeners[conversation_id]
+            listeners = _listeners.get(conversation_id)
+            if listeners is not None:
+                listeners.discard(queue)
+                if not listeners:
+                    _listeners.pop(conversation_id, None)
 
     return StreamingResponse(stream(), media_type="text/event-stream")

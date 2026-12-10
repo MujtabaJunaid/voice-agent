@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import time
+from functools import lru_cache
 from typing import Any
 
 from elevenlabs.client import AsyncElevenLabs
@@ -12,6 +13,7 @@ from .config import settings
 SIGNATURE_TOLERANCE_SECONDS = 30 * 60
 
 
+@lru_cache
 def client() -> AsyncElevenLabs:
     return AsyncElevenLabs(api_key=settings().elevenlabs_api_key)
 

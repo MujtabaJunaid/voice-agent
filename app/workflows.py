@@ -10,7 +10,8 @@ from urllib.parse import urlencode
 
 from temporalio import activity, workflow
 from temporalio.client import Client
-from temporalio.common import RetryPolicy
+from temporalio.common import RetryPolicy, WorkflowIDConflictPolicy
+from temporalio.exceptions import ActivityError
 from temporalio.service import RPCError
 
 with workflow.unsafe.imports_passed_through():
@@ -126,6 +127,10 @@ class ReminderWorkflow:
             "start_to_close_timeout": timedelta(seconds=60),
             "retry_policy": RetryPolicy(maximum_attempts=3),
         }
+        dial_options = {
+            "start_to_close_timeout": timedelta(seconds=60),
+            "retry_policy": RetryPolicy(maximum_attempts=1),
+        }
 
         appointment = await workflow.execute_activity(
             load_appointment, request.appointment_id, **options
@@ -150,23 +155,29 @@ class ReminderWorkflow:
                 return appointment.status
 
             self._call_finished = False
-            await workflow.execute_activity(
-                place_call, CallRequest(request.appointment_id, attempt), **options
-            )
-
+            placed = True
             try:
-                await workflow.wait_condition(
-                    lambda: self._call_finished,
-                    timeout=timedelta(seconds=request.answer_window_seconds),
+                await workflow.execute_activity(
+                    place_call, CallRequest(request.appointment_id, attempt), **dial_options
                 )
-            except TimeoutError:
-                workflow.logger.info("no post-call webhook within the answer window")
+            except ActivityError:
+                placed = False
+                workflow.logger.warning("attempt %s could not be placed", attempt)
 
-            appointment = await workflow.execute_activity(
-                load_appointment, request.appointment_id, **options
-            )
-            if appointment.status in SETTLED_STATUSES:
-                return appointment.status
+            if placed:
+                try:
+                    await workflow.wait_condition(
+                        lambda: self._call_finished,
+                        timeout=timedelta(seconds=request.answer_window_seconds),
+                    )
+                except TimeoutError:
+                    workflow.logger.info("no post-call webhook within the answer window")
+
+                appointment = await workflow.execute_activity(
+                    load_appointment, request.appointment_id, **options
+                )
+                if appointment.status in SETTLED_STATUSES:
+                    return appointment.status
 
             if attempt < request.max_attempts:
                 await workflow.sleep(timedelta(seconds=request.retry_gap_seconds))
@@ -200,6 +211,7 @@ async def start_reminder(appointment_id: int) -> str:
         ),
         id=workflow_id(appointment_id),
         task_queue=config.temporal_task_queue,
+        id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
     )
     return handle.id
 
