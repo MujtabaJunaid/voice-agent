@@ -142,7 +142,8 @@ def encode_mp3(source: pathlib.Path, target: pathlib.Path) -> bool:
     if tool is None:
         return False
     done = subprocess.run(
-        [tool, "-y", "-i", str(source), "-codec:a", "libmp3lame", "-q:a", "5", str(target)],
+        [tool, "-y", "-i", str(source), "-codec:a", "libmp3lame",
+         "-ar", "44100", "-ac", "2", "-q:a", "4", str(target)],
         capture_output=True,
         text=True,
     )
@@ -226,7 +227,8 @@ def render_video(
     done = subprocess.run(
         [tool, "-y", "-f", "concat", "-safe", "0", "-i", str(listing), "-i", str(audio),
          "-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p",
-         "-r", "12", "-c:a", "aac", "-b:a", "128k", "-shortest", str(target)],
+         "-r", "12", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+         "-movflags", "+faststart", "-shortest", str(target)],
         capture_output=True,
         text=True,
     )

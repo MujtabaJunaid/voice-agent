@@ -4,9 +4,9 @@ One real call, recorded as it ran. No human spoke on either end and no telephony
 a caller agent rings the clinic on a customer's behalf, the receptionist agent answers with the
 same prompt and the same webhook tools the phone path uses, and the booking lands in Postgres.
 
-[![An agent-to-agent booking call](duet-call.gif)](duet-call.mp4)
+[![An agent-to-agent booking call](duet-call.gif)](https://github.com/MujtabaJunaid/voice-agent/raw/main/demo/duet-call.mp4)
 
-**▶ [Watch it with sound](duet-call.mp4)** · [audio only](duet-call.mp3)
+The GIF is silent. **▶ [Play it with sound](https://github.com/MujtabaJunaid/voice-agent/raw/main/demo/duet-call.mp4)** · [audio only](https://github.com/MujtabaJunaid/voice-agent/raw/main/demo/duet-call.mp3)
 
 | File | What it is |
 |---|---|
