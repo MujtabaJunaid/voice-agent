@@ -4,12 +4,23 @@ One real call, recorded as it ran. No human spoke on either end and no telephony
 a caller agent rings the clinic on a customer's behalf, the receptionist agent answers with the
 same prompt and the same webhook tools the phone path uses, and the booking lands in Postgres.
 
+[![An agent-to-agent booking call](duet-call.gif)](duet-call.mp4)
+
+**▶ [Watch it with sound](duet-call.mp4)** · [audio only](duet-call.mp3)
+
 | File | What it is |
 |---|---|
-| `duet-call.mp4` | The call with the words on screen — the quickest way to see what happened |
+| `duet-call.mp4` | The call with the words on screen and sound — the one to watch |
+| `duet-call.gif` | The same thing without sound, so it plays inline on GitHub |
 | `duet-call.mp3` | Audio only. A different voice for each agent |
 | `duet-transcript.md` | Every turn, every tool call and its result, and the rows left in Postgres |
 | `duet-transcript.json` | The same thing for diffing one run against another |
+| `duet-stored.png` | The rows the call wrote to Postgres |
+| `tests-passing.png` | The suite covering the flow and its guardrails |
+
+![The rows the call wrote to Postgres](duet-stored.png)
+
+![pytest, 29 passing](tests-passing.png)
 
 Both agents are `llama3.2:3b` running locally through Ollama, so the call cost nothing and
 needed no API key. That model is far weaker than one that would answer a real phone, which is

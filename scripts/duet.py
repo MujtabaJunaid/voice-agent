@@ -1,9 +1,10 @@
 """Run an agent-to-agent booking call and record it: scripts/duet.py --goal "book a cleaning".
 
 Two agents talk to each other with no human on either end: one calls on behalf of a customer,
-the other is the clinic receptionist with the real webhook tools. Writes the transcript, an MP3 of
-the two voices and an MP4 into demo/. The recording needs Windows SAPI and ffmpeg; without either
-the transcript is still written and the booking still lands in Postgres.
+the other is the clinic receptionist with the real webhook tools. Writes the transcript, an MP3
+of the two voices, an MP4, and a silent GIF of it for READMEs, into demo/. The recording needs
+Windows SAPI and ffmpeg; without either the transcript is still written and the booking still
+lands in Postgres.
 """
 
 import argparse
@@ -28,6 +29,8 @@ CALLER_VOICE = "Microsoft David Desktop"
 GAP_SECONDS = 0.4
 FRAME_SIZE = (1280, 720)
 WRAP_COLUMNS = 44
+GIF_WIDTH = 760
+GIF_FPS = 6
 
 SPEAK_SCRIPT = """param([string]$Plan)
 $ErrorActionPreference = 'Stop'
@@ -233,6 +236,26 @@ def render_video(
     return True
 
 
+def render_gif(video: pathlib.Path, workspace: pathlib.Path, target: pathlib.Path) -> bool:
+    tool = ffmpeg()
+    if tool is None:
+        return False
+    palette = workspace / "palette.png"
+    scale = f"fps={GIF_FPS},scale={GIF_WIDTH}:-1:flags=lanczos"
+    for arguments in (
+        [tool, "-y", "-i", str(video), "-vf", f"{scale},palettegen=stats_mode=diff",
+         str(palette)],
+        [tool, "-y", "-i", str(video), "-i", str(palette), "-lavfi",
+         f"{scale}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
+         str(target)],
+    ):
+        done = subprocess.run(arguments, capture_output=True, text=True)
+        if done.returncode != 0:
+            logging.warning("could not render gif: %s", done.stderr.strip()[-400:])
+            return False
+    return True
+
+
 def write_transcript(
     result: duet.DuetResult,
     appointment: dict | None,
@@ -369,8 +392,11 @@ async def main() -> None:
             print("Pillow not installed, skipping the video")
             return
         video = out / "duet-call.mp4"
-        if render_video(frames, audio, workspace, video):
-            print(f"wrote {video}")
+        if not render_video(frames, audio, workspace, video):
+            return
+        print(f"wrote {video}")
+        if render_gif(video, workspace, out / "duet-call.gif"):
+            print(f"wrote {out / 'duet-call.gif'}")
 
 
 if __name__ == "__main__":

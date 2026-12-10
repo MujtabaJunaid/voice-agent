@@ -12,6 +12,29 @@ There is also a third path that needs no phone, no tunnel and no ElevenLabs acco
 That is how the flow is tested and demonstrated end to end without a human on either end of
 the line.
 
+## Demo
+
+One real agent-to-agent call, recorded as it ran. Nobody spoke on either end of it.
+
+[![An agent-to-agent booking call](demo/duet-call.gif)](demo/duet-call.mp4)
+
+**▶ [Watch it with sound](demo/duet-call.mp4)** (68 seconds) · [audio only](demo/duet-call.mp3)
+· [every turn and tool call](demo/duet-transcript.md)
+
+The caller agent asks for a weekday morning cleaning, the receptionist agent checks real
+availability and offers real times, and the caller picks one. Watch the middle of it: the
+receptionist tries to book with a placeholder phone number, the API refuses it, and it has to
+go back and ask the caller for a real one. That refusal comes from the tool layer, not from the
+prompt — which is the whole point.
+
+### What the call left in Postgres
+
+![The rows the call wrote to Postgres](demo/duet-stored.png)
+
+### The tests that cover it
+
+![pytest, 29 passing](demo/tests-passing.png)
+
 ## The two modes
 
 `MODE` in `.env` is the only thing that changes.
@@ -89,7 +112,7 @@ ollama pull llama3.2:3b
 ```
 
 The call is written to `demo/`: the transcript as Markdown and JSON, an MP3 with a different
-voice for each agent, and an MP4 with the words on screen. `--no-record` keeps just the
+voice for each agent, an MP4 with the words on screen, and a silent GIF of it for READMEs. `--no-record` keeps just the
 transcript; `--goal`, `--name` and `--phone` change what the caller is after. The recording
 needs ffmpeg and Windows SAPI — without them the transcript is still written and the booking
 still happens.
